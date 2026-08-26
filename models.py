@@ -68,6 +68,7 @@ SettleMethod: TypeAlias = Callable[
 class Strategy:
     key: str
     name: str
+    description: str
     prepare: PrepareMethod
     create_orders: OrderMethod
     settle: SettleMethod

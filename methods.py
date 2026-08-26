@@ -634,9 +634,21 @@ def settle_IB4(
 
     raise ValueError(f"Unsupported IB4 mode: {state.mode}")
 
+def get_default_constants(product: str, method: TradeMethod) -> Constants:
+    product_key = product.upper()
+    try:
+        defaults = DEFAULTS_BY_PRODUCT[product_key][method.key]
+    except KeyError:
+        raise ValueError(
+            f"No defaults registered for product={product_key!r}, "
+            f"strategy={method.key!r}. Pass constants explicitly."
+        ) from None
+    return replace(defaults)
+
 IB1 = Strategy(
     key="IB1",
-    name="IB V1",
+    name="V1",
+    description="최초의 무한매수법",
     prepare=prepare_fixed_amount,
     create_orders=create_orders_IB1,
     settle=settle_IB1,
@@ -644,7 +656,8 @@ IB1 = Strategy(
 
 IB2_2 = Strategy(
     key="IB2_2",
-    name="IB V2.2",
+    name="V2.2",
+    description="별지점 매수 + 쿼터손절 매도",
     prepare=prepare_IB2_2,
     create_orders=create_orders_IB2_2,
     settle=settle_IB1_IB2_2,
@@ -652,7 +665,8 @@ IB2_2 = Strategy(
 
 IB3 = Strategy(
     key="IB3",
-    name="IB V3",
+    name="V3",
+    description="V2.2에서 자잘하게 수정됨, 반복리 기반",
     prepare=prepare_fixed_amount,
     create_orders=create_orders_IB3,
     settle=settle_IB3,
@@ -660,7 +674,8 @@ IB3 = Strategy(
 
 IB4 = Strategy(
     key="IB4",
-    name="IB V4",
+    name="V4",
+    description="별지점 일반모드 + 리버스모드",
     prepare=prepare_IB4,
     create_orders=create_orders_IB4,
     settle=settle_IB4,
@@ -680,15 +695,3 @@ DEFAULTS_BY_PRODUCT: dict[str, dict[str, Constants]] = {
         "IB4": Constants(20, 20, 20, c_half_realtime),
     },
 }
-
-
-def get_default_constants(product: str, method: TradeMethod) -> Constants:
-    product_key = product.upper()
-    try:
-        defaults = DEFAULTS_BY_PRODUCT[product_key][method.key]
-    except KeyError:
-        raise ValueError(
-            f"No defaults registered for product={product_key!r}, "
-            f"strategy={method.key!r}. Pass constants explicitly."
-        ) from None
-    return replace(defaults)

@@ -1,0 +1,1 @@
+.\.venv\Scripts\python.exe -m PyInstaller --noconfirm --clean --onefile --windowed --name IBBacktester --collect-all PyQt6 --collect-all pandas --collect-all matplotlib --add-data "market_data;market_data" --add-data "fonts;fonts" --add-data "assets;assets" ui.py

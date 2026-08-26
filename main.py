@@ -1,6 +1,6 @@
 from copy import copy
 
-from backtest import calculate_buy_unit, run_backtests
+from backtest import BacktestCase, calculate_buy_unit, run_backtest
 from methods import IB4, create_orders_IB4quartersell, get_default_constants
 from models import State, Strategy
 from report import print_state
@@ -34,6 +34,7 @@ def main():
     IB4_40 = Strategy(
         key="IB4_40",
         name="IB4_40",
+        description=IB4.description,
         prepare=IB4.prepare,
         create_orders=IB4.create_orders,
         settle=IB4.settle,
@@ -42,31 +43,39 @@ def main():
     IB4_40_quartersell = Strategy(
         key="IB4_40_QUARTERSELL",
         name="IB4_40_quartersell",
+        description=IB4.description,
         prepare=IB4.prepare,
         create_orders=create_orders_IB4quartersell,
         settle=IB4.settle,
     )
 
-    tqqq_results = run_backtests(
-        csv_path=tqqq_path,
-        initial_state=tqqq_initial_state,
-        methods=[IB4_40, IB4_40_quartersell],
-        graph_path="output/tqqq_2022.png",
-        product="TQQQ",
-        constants=tqqq_40_constants,
+    tests = [
+        BacktestCase(
+            name="TQQQ_40",
+            csv_path=tqqq_path,
+            initial_state=tqqq_initial_state,
+            methods=[IB4_40, IB4_40_quartersell],
+            product="TQQQ",
+            constants=tqqq_40_constants,
+            graph_path="output/tqqq_2022.png",
+        ),
+        BacktestCase(
+            name="SOXL_40",
+            csv_path=soxl_path,
+            initial_state=soxl_initial_state,
+            methods=[IB4_40, IB4_40_quartersell],
+            product="SOXL",
+            constants=soxl_40_constants,
+            graph_path="output/soxl_2022.png",
+        ),
+    ]
+    results = run_backtest(
+        tests=tests,
         start_date=start_date,
         end_date=end_date,
     )
-    soxl_results = run_backtests(
-        csv_path=soxl_path,
-        initial_state=soxl_initial_state,
-        methods=[IB4_40, IB4_40_quartersell],
-        graph_path="output/soxl_2022.png",
-        product="SOXL",
-        constants=soxl_40_constants,
-        start_date=start_date,
-        end_date=end_date,
-    )
+    tqqq_results = results["TQQQ_40"]
+    soxl_results = results["SOXL_40"]
 
 
 

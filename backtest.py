@@ -1,4 +1,5 @@
 from copy import copy
+from dataclasses import dataclass
 from pathlib import Path
 
 import pandas as pd
@@ -7,6 +8,17 @@ from engine import trade
 from methods import get_default_constants
 from models import Constants, State, TradeMethod
 from report import export_comparison_graph, export_csv
+
+
+@dataclass
+class BacktestCase:
+    name: str
+    csv_path: str | Path
+    initial_state: State
+    methods: list[TradeMethod]
+    product: str
+    constants: Constants | None = None
+    graph_path: str | Path | None = None
 
 
 def calculate_buy_unit(
@@ -19,7 +31,7 @@ def calculate_buy_unit(
     return int(round(splits.prod()))
 
 
-def run_backtest(
+def _run_method_backtest(
     csv_path: str | Path,
     initial_state: State,
     method: TradeMethod,
@@ -31,6 +43,8 @@ def run_backtest(
 ) -> tuple[State, pd.DataFrame]:
     if constants is None:
         constants = get_default_constants(product, method)
+    else:
+        constants = copy(constants)
 
     data = pd.read_csv(csv_path, parse_dates=["Date"])
     data["_Previous Close"] = data["Close"].shift(1)
@@ -83,21 +97,16 @@ def run_backtest(
     return state, result
 
 
-def run_backtests(
-    csv_path: str | Path,
-    initial_state: State,
-    methods: list[TradeMethod],
-    graph_path: str | Path,
-    product: str,
-    constants: Constants | None = None,
+def _run_backtest_case(
+    test: BacktestCase,
     start_date: str | int | None = None,
     end_date: str | int | None = None,
 ) -> dict[str, tuple[State, pd.DataFrame]]:
-    if not methods:
+    if not test.methods:
         raise ValueError("methods에 하나 이상의 방법을 넣어야 합니다.")
 
     results: dict[str, tuple[State, pd.DataFrame]] = {}
-    for method in methods:
+    for method in test.methods:
         base_name = method.name
         name = base_name
         number = 2
@@ -105,18 +114,39 @@ def run_backtests(
             name = f"{base_name}_{number}"
             number += 1
 
-        results[name] = run_backtest(
-            csv_path=csv_path,
-            initial_state=initial_state,
+        results[name] = _run_method_backtest(
+            csv_path=test.csv_path,
+            initial_state=test.initial_state,
             method=method,
-            product=product,
-            constants=constants,
+            product=test.product,
+            constants=test.constants,
             start_date=start_date,
             end_date=end_date,
         )
 
-    export_comparison_graph(
-        {name: result for name, (_, result) in results.items()},
-        graph_path,
-    )
+    if test.graph_path is not None:
+        export_comparison_graph(
+            {name: result for name, (_, result) in results.items()},
+            test.graph_path,
+        )
+    return results
+
+
+def run_backtest(
+    tests: list[BacktestCase],
+    start_date: str | int | None = None,
+    end_date: str | int | None = None,
+) -> dict[str, dict[str, tuple[State, pd.DataFrame]]]:
+    if not tests:
+        raise ValueError("tests에 하나 이상의 백테스트를 넣어야 합니다.")
+
+    results: dict[str, dict[str, tuple[State, pd.DataFrame]]] = {}
+    for test in tests:
+        if test.name in results:
+            raise ValueError(f"백테스트 이름이 중복되었습니다: {test.name!r}")
+        results[test.name] = _run_backtest_case(
+            test,
+            start_date=start_date,
+            end_date=end_date,
+        )
     return results
