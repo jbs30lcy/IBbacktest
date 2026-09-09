@@ -127,13 +127,6 @@ def prepare_IB4(state: State, constants: Constants) -> None:
             raise RuntimeError("이게 0이면 alternate여야 하는데 이상하당")
         state.buy_amount = state.cash / remaining_turns
 
-def create_orders_entire_sell(
-    state: State,
-    constants: Constants,
-    prices: Prices,
-) -> List[Order]:
-    return [MOCsell(quantity=state.quantity, t_effect=e_zero)]
-
 def create_orders_IB1(
     state: State,
     constants: Constants,
@@ -141,7 +134,7 @@ def create_orders_IB1(
 ) -> List[Order]:
     amount = state.buy_amount
     if state.quantity > 0 and state.cash < amount:
-        return create_orders_entire_sell(state, constants, prices)
+        return [MOCsell(quantity=state.quantity, t_effect=e_zero)]
 
     if state.t == 0:
         return [MOObuy(amount=amount, t_effect=e_1)]
@@ -374,6 +367,51 @@ def create_orders_IB4quartersell(
         ),
     ])
     return orders
+
+
+def create_orders_IB4entiresell(
+    state: State,
+    constants: Constants,
+    prices: Prices,
+) -> List[Order]:
+    if state.mode == "alternate":
+        return [MOCsell(quantity=state.quantity, t_effect=e_zero)]
+    return create_orders_IB4(state, constants, prices)
+
+
+def create_orders_IB4_WeakHalt(
+    state: State,
+    constants: Constants,
+    prices: Prices,
+) -> List[Order]:
+    """In alternate mode, wait for recovery to the star-reference price."""
+    if state.mode == "alternate":
+        recovery_price = state.average_price * (1 - constants.star_reference * 0.01)
+        return [LOsell(recovery_price, quantity=state.quantity, t_effect=e_zero)]
+    return create_orders_IB4(state, constants, prices)
+
+
+def create_orders_IB4_OHalt(
+    state: State,
+    constants: Constants,
+    prices: Prices,
+) -> List[Order]:
+    """In alternate mode, wait until the position can be sold at break-even."""
+    if state.mode == "alternate":
+        return [LOsell(state.average_price, quantity=state.quantity, t_effect=e_zero)]
+    return create_orders_IB4(state, constants, prices)
+
+
+def create_orders_IB4_StrongHalt(
+    state: State,
+    constants: Constants,
+    prices: Prices,
+) -> List[Order]:
+    """In alternate mode, wait for the standard IB4 profit target."""
+    if state.mode == "alternate":
+        target_price = state.average_price * (1 + constants.sell_reference * 0.01)
+        return [LOsell(target_price, quantity=state.quantity, t_effect=e_zero)]
+    return create_orders_IB4(state, constants, prices)
 
 
 def calculate_compound_profit(
@@ -609,11 +647,29 @@ def settle_alternate_IB4(
 
     state.alter_t += 1
     recovery_price = state.average_price * (
-        1 - constants.sell_reference * 0.01
+        1 - constants.star_reference * 0.01
     )
     if prices.close > recovery_price:
         state.mode = "normal"
         state.alter_t = 0
+
+
+def settle_alternate_IB4quartersell(
+    state: State,
+    executed: list[Order],
+    constants: Constants,
+) -> None:
+    for order in executed:
+        apply_t_effect(state, order)
+
+    apply_sell_profits_IB4(state, executed, constants)
+
+    if state.quantity == 0:
+        restart(state, constants)
+        return
+
+    state.mode = "normal"
+    state.alter_t = 0
 
 
 def settle_IB4(
@@ -627,12 +683,130 @@ def settle_IB4(
         return
 
     if state.mode == "alternate":
-        if prices is None:
-            raise ValueError("IB4 alternate settlement requires current prices.")
         settle_alternate_IB4(state, executed, constants, prices)
         return
 
     raise ValueError(f"Unsupported IB4 mode: {state.mode}")
+
+
+def settle_IB4quartersell(
+    state: State,
+    executed: list[Order],
+    constants: Constants,
+    prices: Prices | None = None,
+) -> None:
+    if state.mode == "normal":
+        settle_normal_IB4(state, executed, constants)
+        return
+
+    if state.mode == "alternate":
+        settle_alternate_IB4quartersell(state, executed, constants)
+        return
+
+    raise ValueError(f"Unsupported IB4 quarter-sell mode: {state.mode}")
+
+
+def settle_IB4entiresell(
+    state: State,
+    executed: list[Order],
+    constants: Constants,
+    prices: Prices | None = None,
+) -> None:
+    if state.mode == "normal":
+        settle_normal_IB4(state, executed, constants)
+        return
+
+    if state.mode == "alternate":
+        settle_alternate_IB4quartersell(state, executed, constants)
+        return
+
+    raise ValueError(f"Unsupported IB4 entire-sell mode: {state.mode}")
+
+
+def settle_alternate_IB4_halt(
+    state: State,
+    executed: list[Order],
+    constants: Constants,
+) -> None:
+    """Settle a halt strategy without leaving alternate mode before its LO sells."""
+    for order in executed:
+        apply_t_effect(state, order)
+
+    apply_sell_profits_IB4(state, executed, constants)
+
+    if state.quantity == 0:
+        restart(state, constants)
+
+
+def settle_IB4_halt(
+    state: State,
+    executed: list[Order],
+    constants: Constants,
+    prices: Prices | None = None,
+) -> None:
+    if state.mode == "normal":
+        settle_normal_IB4(state, executed, constants)
+        return
+
+    if state.mode == "alternate":
+        settle_alternate_IB4_halt(state, executed, constants)
+        return
+
+    raise ValueError(f"Unsupported IB4 halt mode: {state.mode}")
+
+
+def settle_IB4_intervalx2(
+    state: State,
+    executed: list[Order],
+    constants: Constants,
+    prices: Prices | None = None,
+) -> None:
+    """Apply IB4 settlement and slow the trading interval after alternate recovery."""
+    was_alternate = state.mode == "alternate"
+    restart_required = state.quantity == 0
+
+    settle_IB4(state, executed, constants, prices)
+
+    if restart_required:
+        state.interval = 1
+    elif was_alternate and state.mode == "normal":
+        state.interval = min(state.interval * 2, 8)
+
+
+def settle_IB4_qsIntx2(
+    state: State,
+    executed: list[Order],
+    constants: Constants,
+    prices: Prices | None = None,
+) -> None:
+    """Apply QuarterSell settlement with the Interval x2 timing rule."""
+    was_alternate = state.mode == "alternate"
+    restart_required = state.quantity == 0
+
+    settle_IB4quartersell(state, executed, constants, prices)
+
+    if restart_required:
+        state.interval = 1
+    elif was_alternate and state.mode == "normal":
+        state.interval = min(state.interval * 2, 8)
+
+
+def settle_IB4_esIntx2(
+    state: State,
+    executed: list[Order],
+    constants: Constants,
+    prices: Prices | None = None,
+) -> None:
+    """Apply EntireSell settlement and slow the next cycle after exhaustion."""
+    was_alternate = state.mode == "alternate"
+
+    settle_IB4entiresell(state, executed, constants, prices)
+
+    if was_alternate:
+        state.interval = min(state.interval * 2, 8)
+    elif state.quantity == 0:
+        state.interval = 1
+
 
 def get_default_constants(product: str, method: TradeMethod) -> Constants:
     product_key = product.upper()
@@ -681,17 +855,105 @@ IB4 = Strategy(
     settle=settle_IB4,
 )
 
+IB4quartersell = Strategy(
+    key="IB4quartersell",
+    name="V4 QuarterSell",
+    description="리버스 모드 대신 쿼터매도만",
+    prepare=prepare_IB4,
+    create_orders=create_orders_IB4quartersell,
+    settle=settle_IB4quartersell,
+)
+
+IB4entiresell = Strategy(
+    key="IB4entiresell",
+    name="V4 EntireSell",
+    description="리버스 모드 대신 전량매도",
+    prepare=prepare_IB4,
+    create_orders=create_orders_IB4entiresell,
+    settle=settle_IB4entiresell,
+)
+
+IB4_WeakHalt = Strategy(
+    key="IB4_WeakHalt",
+    name="V4 Weak Halt",
+    description="소진 시 별 지점 회복가까지 기다리기",
+    prepare=prepare_IB4,
+    create_orders=create_orders_IB4_WeakHalt,
+    settle=settle_IB4,
+)
+
+IB4_OHalt = Strategy(
+    key="IB4_OHalt",
+    name="V4 O Halt",
+    description="소진 시 평단가까지 기다리기",
+    prepare=prepare_IB4,
+    create_orders=create_orders_IB4_OHalt,
+    settle=settle_IB4_halt,
+)
+
+IB4_StrongHalt = Strategy(
+    key="IB4_StrongHalt",
+    name="V4 Strong Halt",
+    description="소진시 지정가 매도가까지 기다리기",
+    prepare=prepare_IB4,
+    create_orders=create_orders_IB4_StrongHalt,
+    settle=settle_IB4_halt,
+)
+
+IB4_intervalx2 = Strategy(
+    key="IB4_intervalx2",
+    name="V4 Interval x2",
+    description="하락장 지속 시 거래 간격을 2배",
+    prepare=prepare_IB4,
+    create_orders=create_orders_IB4,
+    settle=settle_IB4_intervalx2,
+)
+
+IB4_qsIntx2 = Strategy(
+    key="IB4_qsIntx2",
+    name="V4 QSInt x2",
+    description="QuarterSell + intervalx2",
+    prepare=prepare_IB4,
+    create_orders=create_orders_IB4quartersell,
+    settle=settle_IB4_qsIntx2,
+)
+
+IB4_esIntx2 = Strategy(
+    key="IB4_esIntx2",
+    name="V4 ESInt x2",
+    description="EntireSell + intervalx2",
+    prepare=prepare_IB4,
+    create_orders=create_orders_IB4entiresell,
+    settle=settle_IB4_esIntx2,
+)
+
 DEFAULTS_BY_PRODUCT: dict[str, dict[str, Constants]] = {
     "TQQQ": {
         "IB1": Constants(10, 10, 40, c_no),
         "IB2_2": Constants(10, 10, 40, c_no),
         "IB3": Constants(15, 15, 20, c_half_realtime),
         "IB4": Constants(15, 15, 20, c_half_realtime),
+        "IB4quartersell": Constants(15, 15, 20, c_half_realtime),
+        "IB4entiresell": Constants(15, 15, 20, c_half_realtime),
+        "IB4_WeakHalt": Constants(15, 15, 20, c_half_realtime),
+        "IB4_OHalt": Constants(15, 15, 20, c_half_realtime),
+        "IB4_StrongHalt": Constants(15, 15, 20, c_half_realtime),
+        "IB4_intervalx2": Constants(15, 15, 20, c_half_realtime),
+        "IB4_qsIntx2": Constants(15, 15, 20, c_half_realtime),
+        "IB4_esIntx2": Constants(15, 15, 20, c_half_realtime),
     },
     "SOXL": {
         "IB1": Constants(10, 10, 40, c_no),
         "IB2_2": Constants(10, 10, 40, c_no),
         "IB3": Constants(20, 20, 20, c_half_realtime),
         "IB4": Constants(20, 20, 20, c_half_realtime),
+        "IB4quartersell": Constants(20, 20, 20, c_half_realtime),
+        "IB4entiresell": Constants(20, 20, 20, c_half_realtime),
+        "IB4_WeakHalt": Constants(20, 20, 20, c_half_realtime),
+        "IB4_OHalt": Constants(20, 20, 20, c_half_realtime),
+        "IB4_StrongHalt": Constants(20, 20, 20, c_half_realtime),
+        "IB4_intervalx2": Constants(20, 20, 20, c_half_realtime),
+        "IB4_qsIntx2": Constants(20, 20, 20, c_half_realtime),
+        "IB4_esIntx2": Constants(20, 20, 20, c_half_realtime),
     },
 }

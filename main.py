@@ -1,7 +1,7 @@
 from copy import copy
 
 from backtest import BacktestCase, calculate_buy_unit, run_backtest
-from methods import IB4, create_orders_IB4quartersell, get_default_constants
+from methods import IB4, IB4quartersell, get_default_constants
 from models import State, Strategy
 from report import print_state
 
@@ -43,10 +43,10 @@ def main():
     IB4_40_quartersell = Strategy(
         key="IB4_40_QUARTERSELL",
         name="IB4_40_quartersell",
-        description=IB4.description,
-        prepare=IB4.prepare,
-        create_orders=create_orders_IB4quartersell,
-        settle=IB4.settle,
+        description=IB4quartersell.description,
+        prepare=IB4quartersell.prepare,
+        create_orders=IB4quartersell.create_orders,
+        settle=IB4quartersell.settle,
     )
 
     tests = [

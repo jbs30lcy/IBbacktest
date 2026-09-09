@@ -7,7 +7,12 @@ import pandas as pd
 from engine import trade
 from methods import get_default_constants
 from models import Constants, State, TradeMethod
-from report import export_comparison_graph, export_csv
+from report import (
+    DEFAULT_GRAPH_TYPES,
+    comparison_graph_paths,
+    export_comparison_graph,
+    export_csv,
+)
 
 
 @dataclass
@@ -67,13 +72,11 @@ def _run_method_backtest(
     records = []
 
     for row in range(len(selected_data)):
-        state = trade(
-            state,
-            constants,
-            selected_data,
-            row,
-            method,
-        )
+        if state.wait_t >= state.interval - 1:
+            state = trade(state, constants, selected_data, row, method)
+            state.wait_t = 0
+        else:
+            state.wait_t += 1
         csv_row = selected_data.iloc[row]
         position_value = state.quantity * csv_row["Close"]
         records.append({
@@ -88,10 +91,27 @@ def _run_method_backtest(
             "Buy Unit": state.buy_unit,
             "Mode": state.mode,
             "Position Value": position_value,
+            "Actual Cash": state.profit + state.cash,
             "Total Value": state.profit + state.cash + position_value,
         })
 
     result = pd.DataFrame(records)
+    peak_value = result["Total Value"].cummax()
+    result["Drawdown"] = (peak_value - result["Total Value"]).clip(lower=0)
+    result["Drawdown Ratio (%)"] = (
+        result["Drawdown"]
+        .div(peak_value.where(peak_value != 0))
+        .mul(100)
+        .fillna(0)
+        .clip(lower=0)
+    )
+    # Keep the requested period and principal with the in-memory result so the
+    # graph renderer can calculate returns without changing the exported CSV.
+    result.attrs.update(
+        initial_capital=float(state.initial_capital),
+        start_date=start,
+        end_date=end,
+    )
     if output_csv_path is not None:
         export_csv(result, output_csv_path)
     return state, result
@@ -101,6 +121,7 @@ def _run_backtest_case(
     test: BacktestCase,
     start_date: str | int | None = None,
     end_date: str | int | None = None,
+    graph_types=DEFAULT_GRAPH_TYPES,
 ) -> dict[str, tuple[State, pd.DataFrame]]:
     if not test.methods:
         raise ValueError("methods에 하나 이상의 방법을 넣어야 합니다.")
@@ -125,10 +146,14 @@ def _run_backtest_case(
         )
 
     if test.graph_path is not None:
-        export_comparison_graph(
-            {name: result for name, (_, result) in results.items()},
+        comparison_results = {
+            name: (result, None) for name, (_, result) in results.items()
+        }
+        for graph_type, graph_path in comparison_graph_paths(
             test.graph_path,
-        )
+            graph_types,
+        ):
+            export_comparison_graph(comparison_results, graph_path, graph_type)
     return results
 
 
@@ -136,6 +161,7 @@ def run_backtest(
     tests: list[BacktestCase],
     start_date: str | int | None = None,
     end_date: str | int | None = None,
+    graph_types=DEFAULT_GRAPH_TYPES,
 ) -> dict[str, dict[str, tuple[State, pd.DataFrame]]]:
     if not tests:
         raise ValueError("tests에 하나 이상의 백테스트를 넣어야 합니다.")
@@ -148,5 +174,6 @@ def run_backtest(
             test,
             start_date=start_date,
             end_date=end_date,
+            graph_types=graph_types,
         )
     return results

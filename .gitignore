@@ -31,7 +31,9 @@ htmlcov/
 .vscode/
 .DS_Store
 Thumbs.db
+Privacy.xlsx
 
 # Generated backtest results
 output/
 *.log
+manual/

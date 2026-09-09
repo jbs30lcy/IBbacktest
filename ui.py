@@ -1,20 +1,24 @@
 from __future__ import annotations
 
 import csv
+import re
 import sys
 from dataclasses import dataclass
 from datetime import datetime
 from pathlib import Path
 from typing import Any
 
-from PyQt6.QtCore import QDate, QRectF, Qt, QThread, pyqtSignal
+from PyQt6.QtCore import QDate, QRectF, QSettings, Qt, QThread, pyqtSignal
 from PyQt6.QtGui import QColor, QFont, QFontDatabase, QPainter, QPen, QTextCharFormat
 from PyQt6.QtWidgets import (
     QApplication,
     QButtonGroup,
     QCheckBox,
+    QColorDialog,
     QComboBox,
     QDateEdit,
+    QDialog,
+    QDialogButtonBox,
     QFileDialog,
     QFrame,
     QGridLayout,
@@ -29,28 +33,75 @@ from PyQt6.QtWidgets import (
     QSlider,
     QStyle,
     QStyleOptionSlider,
+    QToolButton,
     QVBoxLayout,
     QWidget,
 )
 
 from backtest import BacktestCase, calculate_buy_unit, run_backtest
-from methods import IB1, IB2_2, IB3, IB4, get_default_constants
+from get_data import MARKET_TICKERS, download_market_data
+from methods import (
+    IB1,
+    IB2_2,
+    IB3,
+    IB4,
+    IB4_OHalt,
+    IB4_StrongHalt,
+    IB4_WeakHalt,
+    IB4_esIntx2,
+    IB4_intervalx2,
+    IB4_qsIntx2,
+    IB4entiresell,
+    IB4quartersell,
+    get_default_constants,
+)
 from models import CompoundMode, Constants, State, TradeMethod
-from report import export_comparison_graph, export_csv
+from report import (
+    DEFAULT_GRAPH_TYPES,
+    GRAPH_TYPE_OPTIONS,
+    comparison_graph_paths,
+    export_comparison_graph,
+    export_csv,
+    normalize_graph_types,
+)
 
 
 APP_TITLE = "IB Backtester"
+SETTINGS_ORGANIZATION = "IBBacktester"
+DEFAULT_THEME = "blue"
+THEME_NAMES = {"blue", "red"}
 INITIAL_CAPITAL = 20_000
 QUEUE_CHIPS_PER_ROW = 5
+DEFAULT_GRAPH_COLORS = (
+    "#1f77b4",
+    "#ff7f0e",
+    "#2ca02c",
+    "#d62728",
+    "#9467bd",
+    "#8c564b",
+    "#e377c2",
+    "#7f7f7f",
+    "#bcbd22",
+    "#17becf",
+)
 FONT_REGULAR_FILE = "Pretendard-Regular.otf"
 FONT_BOLD_FILE = "Pretendard-Bold.otf"
-STRATEGIES = (IB1, IB2_2, IB3, IB4)
-STRATEGY_DESCRIPTIONS = {
-    "IB1": "최초의 무한매수법",
-    "IB2_2": "별지점 매수 + 쿼터손절 매도",
-    "IB3": "V2.2를 유연하게 다듬은 반복리 전략",
-    "IB4": "별지점 일반모드 + 리버스모드",
-}
+STRATEGIES = (
+    IB1,
+    IB2_2,
+    IB3,
+    IB4,
+    IB4quartersell,
+    IB4entiresell,
+    IB4_WeakHalt,
+    IB4_OHalt,
+    IB4_StrongHalt,
+    IB4_intervalx2,
+    IB4_qsIntx2,
+    IB4_esIntx2,
+)
+MAJOR_DRAWDOWN_START = QDate(2021, 11, 19)
+MAJOR_DRAWDOWN_END = QDate(2022, 12, 28)
 
 
 def application_directory() -> Path:
@@ -65,9 +116,18 @@ def resource_directory() -> Path:
     return Path(getattr(sys, "_MEIPASS", Path(__file__).resolve().parent))
 
 
+def market_data_directory() -> Path:
+    """Return the external market-data folder beside the app or source file."""
+    return application_directory() / "market_data"
+
+
+def market_data_path(product: str) -> Path:
+    return market_data_directory() / f"{product.upper()}_daily.csv"
+
+
 def market_data_date_range(product: str) -> tuple[QDate, QDate]:
-    """Read the first and last available dates from a bundled market-data CSV."""
-    csv_path = resource_directory() / "market_data" / f"{product.upper()}_daily.csv"
+    """Read the first and last available dates from an external market-data CSV."""
+    csv_path = market_data_path(product)
     if not csv_path.is_file():
         raise FileNotFoundError(f"시세 데이터 파일을 찾지 못했습니다: {csv_path}")
 
@@ -87,6 +147,41 @@ def market_data_date_range(product: str) -> tuple[QDate, QDate]:
     return first_date, last_date
 
 
+def next_output_stem(output_directory: Path, now: datetime | None = None) -> str:
+    date_stem = (now or datetime.now()).strftime("%y%m%d")
+    suffix = 1
+    while True:
+        stem = date_stem if suffix == 1 else f"{date_stem} ({suffix})"
+        graph_exists = any(output_directory.glob(f"{stem}*.png"))
+        csv_exists = any(output_directory.glob(f"{stem}_graph*.csv"))
+        if not graph_exists and not csv_exists:
+            return stem
+        suffix += 1
+
+
+def normalized_theme_name(theme_name: str) -> str:
+    return theme_name if theme_name in THEME_NAMES else DEFAULT_THEME
+
+
+def themed_color(color_text: str, theme_name: str) -> str:
+    """Shift blue-family hues to red while preserving saturation and value."""
+    color = QColor(color_text)
+    hue = color.hsvHue()
+    if normalized_theme_name(theme_name) == "red" and 180 <= hue <= 260:
+        color.setHsv(355, color.hsvSaturation(), color.value(), color.alpha())
+    return color.name()
+
+
+def themed_style_sheet(style_sheet: str, theme_name: str) -> str:
+    if normalized_theme_name(theme_name) == DEFAULT_THEME:
+        return style_sheet
+    return re.sub(
+        r"#[0-9a-fA-F]{6}",
+        lambda match: themed_color(match.group(0), theme_name),
+        style_sheet,
+    )
+
+
 def load_application_fonts() -> str:
     """Load bundled Pretendard Regular (400) and Bold (700) fonts."""
     families: list[str] = []
@@ -101,8 +196,7 @@ def load_application_fonts() -> str:
 
 
 class EndpointSlider(QSlider):
-    """Draw a track whose ends meet the handle center at minimum and maximum."""
-
+    
     def paintEvent(self, event) -> None:  # type: ignore[no-untyped-def]
         option = QStyleOptionSlider()
         self.initStyleOption(option)
@@ -155,7 +249,9 @@ class EndpointSlider(QSlider):
                 6.0,
             )
             painter.setPen(Qt.PenStyle.NoPen)
-            painter.setBrush(QColor("#61a5c2"))
+            app = QApplication.instance()
+            theme_name = app.property("themeName") if app is not None else DEFAULT_THEME
+            painter.setBrush(QColor(themed_color("#61a5c2", str(theme_name))))
             painter.drawRoundedRect(progress, 2.5, 2.5)
         painter.end()
 
@@ -287,26 +383,533 @@ class CompoundSelector(QWidget):
         self._buttons[0].setChecked(True)
 
 
+class GraphColorDialog(QDialog):
+    def __init__(
+        self,
+        initial_color: str,
+        used_colors: list[str],
+        parent: QWidget | None = None,
+    ) -> None:
+        super().__init__(parent)
+        self.setWindowTitle("그래프 색상 선택")
+        self.setModal(True)
+        self.setMinimumWidth(430)
+        self._selected_color = QColor(initial_color)
+        if not self._selected_color.isValid():
+            self._selected_color = QColor(DEFAULT_GRAPH_COLORS[0])
+
+        layout = QVBoxLayout(self)
+        layout.setContentsMargins(22, 20, 22, 18)
+        layout.setSpacing(12)
+
+        layout.addWidget(self._dialog_label("기본 그래프 색상"))
+        default_grid = QGridLayout()
+        default_grid.setHorizontalSpacing(8)
+        default_grid.setVerticalSpacing(8)
+        self._add_color_buttons(default_grid, list(DEFAULT_GRAPH_COLORS))
+        layout.addLayout(default_grid)
+
+        layout.addWidget(self._dialog_label("이전 그래프에서 사용한 색상"))
+        used_grid = QGridLayout()
+        used_grid.setHorizontalSpacing(8)
+        used_grid.setVerticalSpacing(8)
+        normalized_used = list(dict.fromkeys(QColor(color).name() for color in used_colors))
+        if normalized_used:
+            self._add_color_buttons(used_grid, normalized_used)
+        else:
+            empty_label = QLabel("아직 사용한 색상이 없습니다.")
+            empty_label.setObjectName("mutedLabel")
+            used_grid.addWidget(empty_label, 0, 0)
+        layout.addLayout(used_grid)
+
+        hex_row = QHBoxLayout()
+        hex_row.setSpacing(8)
+        self.color_preview = QFrame()
+        self.color_preview.setFixedSize(38, 38)
+        self.hex_input = QLineEdit()
+        self.hex_input.setObjectName("hexInput")
+        self.hex_input.setPlaceholderText("#RRGGBB")
+        self.hex_input.setMaxLength(7)
+        self.hex_input.setMinimumHeight(38)
+        self.hex_input.editingFinished.connect(self._apply_hex_input)
+        custom_button = QPushButton("상세 색상 선택…")
+        custom_button.setObjectName("secondaryButton")
+        custom_button.setMinimumHeight(38)
+        custom_button.clicked.connect(self._choose_custom_color)
+        hex_row.addWidget(self.color_preview)
+        hex_row.addWidget(self.hex_input, 1)
+        hex_row.addWidget(custom_button)
+        layout.addLayout(hex_row)
+
+        buttons = QDialogButtonBox(
+            QDialogButtonBox.StandardButton.Ok
+            | QDialogButtonBox.StandardButton.Cancel
+        )
+        buttons.accepted.connect(self._accept_color)
+        buttons.rejected.connect(self.reject)
+        layout.addWidget(buttons)
+        self._set_selected_color(self._selected_color)
+
+    @staticmethod
+    def _dialog_label(text: str) -> QLabel:
+        label = QLabel(text)
+        label.setObjectName("dialogSectionLabel")
+        return label
+
+    def _add_color_buttons(self, layout: QGridLayout, colors: list[str]) -> None:
+        for index, color_text in enumerate(colors):
+            color = QColor(color_text)
+            if not color.isValid():
+                continue
+            normalized = color.name()
+            button = QPushButton()
+            button.setFixedSize(34, 34)
+            button.setToolTip(normalized.upper())
+            button.setCursor(Qt.CursorShape.PointingHandCursor)
+            button.setStyleSheet(
+                f"background: {normalized}; border: 2px solid #34373a; "
+                "border-radius: 5px;"
+            )
+            button.clicked.connect(
+                lambda _checked=False, selected=normalized: self._set_selected_color(
+                    QColor(selected)
+                )
+            )
+            layout.addWidget(button, index // 10, index % 10)
+
+    def _set_selected_color(self, color: QColor) -> None:
+        if not color.isValid():
+            return
+        self._selected_color = color
+        normalized = color.name()
+        self.hex_input.setText(normalized.upper())
+        self.color_preview.setStyleSheet(
+            f"background: {normalized}; border: 2px solid #34373a; "
+            "border-radius: 4px;"
+        )
+
+    def _apply_hex_input(self) -> bool:
+        text = self.hex_input.text().strip()
+        if text and not text.startswith("#"):
+            text = f"#{text}"
+        color = QColor(text)
+        if not color.isValid() or len(text) not in (4, 7):
+            return False
+        self._set_selected_color(color)
+        return True
+
+    def _choose_custom_color(self) -> None:
+        color = QColorDialog.getColor(
+            self._selected_color,
+            self,
+            "상세 그래프 색상 선택",
+        )
+        if color.isValid():
+            self._set_selected_color(color)
+
+    def _accept_color(self) -> None:
+        if not self._apply_hex_input():
+            QMessageBox.warning(
+                self,
+                "색상 확인",
+                "HEX 색상을 #RRGGBB 형식으로 입력해 주세요.",
+            )
+            self.hex_input.setFocus()
+            return
+        self.accept()
+
+    def selected_color(self) -> str:
+        return self._selected_color.name()
+
+
+class ConstantsDialog(QDialog):
+    def __init__(
+        self,
+        constants: Constants,
+        initial_capital: int,
+        recommended_constants: Constants,
+        auto_recommendation: bool,
+        parent: QWidget | None = None,
+    ) -> None:
+        super().__init__(parent)
+        self.setWindowTitle("상수 편집")
+        self.setModal(True)
+        self.setMinimumSize(700, 470)
+        self._recommended_constants = recommended_constants
+
+        layout = QVBoxLayout(self)
+        layout.setContentsMargins(26, 22, 26, 20)
+        layout.setSpacing(12)
+
+        title_row = QHBoxLayout()
+        title = QLabel("백테스트 상수")
+        title.setObjectName("dialogTitle")
+        recommended_button = QPushButton("현재 전략 추천값 불러오기")
+        recommended_button.setObjectName("secondaryButton")
+        recommended_button.clicked.connect(self._load_recommended)
+        title_row.addWidget(title)
+        title_row.addStretch()
+        title_row.addWidget(recommended_button)
+        layout.addLayout(title_row)
+
+        constants_grid = QGridLayout()
+        constants_grid.setHorizontalSpacing(28)
+        constants_grid.setVerticalSpacing(10)
+
+        self.star_slider = ValueSlider(0, 40, constants.star_reference, step=1, integer=True)
+        self.sell_slider = ValueSlider(0, 50, constants.sell_reference, step=1, integer=True)
+        self.division_slider = ValueSlider(8, 80, constants.division_count, step=4, integer=True)
+        self.capital_slider = ValueSlider(
+            10_000,
+            200_000,
+            initial_capital,
+            step=10_000,
+            integer=True,
+            prefix="$",
+            thousands=True,
+            label_width=100,
+        )
+
+        constants_grid.addWidget(self._slider_field("별 지점값 (%)", self.star_slider), 0, 0)
+        constants_grid.addWidget(self._slider_field("지정가 매도 기준값 (%)", self.sell_slider), 0, 1)
+        constants_grid.addWidget(self._slider_field("분할수", self.division_slider), 1, 0)
+        constants_grid.addWidget(self._slider_field("초기 자본", self.capital_slider), 1, 1)
+
+        compound_box = QWidget()
+        compound_layout = QVBoxLayout(compound_box)
+        compound_layout.setContentsMargins(0, 0, 0, 0)
+        compound_layout.setSpacing(5)
+        compound_layout.addWidget(MainWindow._field_label("복리"))
+        self.compound_selector = CompoundSelector()
+        self.compound_selector.set_value(constants.compound)
+        compound_layout.addWidget(self.compound_selector)
+        constants_grid.addWidget(compound_box, 2, 0, 1, 2)
+        constants_grid.setColumnStretch(0, 1)
+        constants_grid.setColumnStretch(1, 1)
+        layout.addLayout(constants_grid)
+
+        self.auto_constants = QCheckBox("전략 또는 종목 변경 시 추천 상수값 자동 반영")
+        self.auto_constants.setObjectName("autoConstants")
+        self.auto_constants.setChecked(auto_recommendation)
+        layout.addWidget(self.auto_constants)
+
+        buttons = QDialogButtonBox(
+            QDialogButtonBox.StandardButton.Save
+            | QDialogButtonBox.StandardButton.Cancel
+        )
+        buttons.button(QDialogButtonBox.StandardButton.Save).setText("적용")
+        buttons.accepted.connect(self.accept)
+        buttons.rejected.connect(self.reject)
+        layout.addWidget(buttons)
+
+    @staticmethod
+    def _slider_field(label_text: str, slider: ValueSlider) -> QWidget:
+        field = QWidget()
+        field_layout = QVBoxLayout(field)
+        field_layout.setContentsMargins(0, 0, 0, 0)
+        field_layout.setSpacing(4)
+        field_layout.addWidget(MainWindow._field_label(label_text))
+        field_layout.addWidget(slider)
+        return field
+
+    def _load_recommended(self) -> None:
+        defaults = self._recommended_constants
+        self.star_slider.set_value(defaults.star_reference)
+        self.sell_slider.set_value(defaults.sell_reference)
+        self.division_slider.set_value(defaults.division_count)
+        self.compound_selector.set_value(defaults.compound)
+
+    def constants(self) -> Constants:
+        return Constants(
+            star_reference=float(self.star_slider.value()),
+            sell_reference=float(self.sell_slider.value()),
+            division_count=int(self.division_slider.value()),
+            compound=self.compound_selector.value(),
+        )
+
+    def initial_capital(self) -> int:
+        return int(self.capital_slider.value())
+
+    def auto_recommendation_enabled(self) -> bool:
+        return self.auto_constants.isChecked()
+
+
+class MarketDataDownloadWorker(QThread):
+    succeeded = pyqtSignal(object)
+    failed = pyqtSignal(str)
+
+    def run(self) -> None:
+        try:
+            paths = download_market_data(market_data_directory())
+            self.succeeded.emit(paths)
+        except Exception as exc:
+            self.failed.emit(f"{type(exc).__name__}: {exc}")
+
+
+class SettingsDialog(QDialog):
+    dataUpdated = pyqtSignal()
+    themeChanged = pyqtSignal(str)
+    graphTypesChanged = pyqtSignal(object)
+    individualCsvChanged = pyqtSignal(bool)
+
+    def __init__(
+        self,
+        current_theme: str,
+        graph_types: tuple[str, ...],
+        export_individual_csv: bool,
+        parent: QWidget | None = None,
+    ) -> None:
+        super().__init__(parent)
+        self.setWindowTitle("설정")
+        self.setModal(True)
+        self.setMinimumSize(570, 470)
+        self.download_worker: MarketDataDownloadWorker | None = None
+
+        layout = QVBoxLayout(self)
+        layout.setContentsMargins(24, 22, 24, 18)
+        layout.setSpacing(14)
+
+        title = QLabel("설정")
+        title.setObjectName("dialogTitle")
+        layout.addWidget(title)
+
+        self.settings_scroll = QScrollArea()
+        self.settings_scroll.setObjectName("settingsScroll")
+        self.settings_scroll.setWidgetResizable(True)
+        self.settings_scroll.setFrameShape(QFrame.Shape.NoFrame)
+        self.settings_scroll.setHorizontalScrollBarPolicy(
+            Qt.ScrollBarPolicy.ScrollBarAlwaysOff
+        )
+
+        scroll_content = QWidget()
+        scroll_layout = QVBoxLayout(scroll_content)
+        scroll_layout.setContentsMargins(0, 0, 6, 0)
+        scroll_layout.setSpacing(12)
+
+        data_card = QFrame()
+        data_card.setObjectName("settingsCard")
+        data_layout = QVBoxLayout(data_card)
+        data_layout.setContentsMargins(16, 14, 16, 16)
+        data_layout.setSpacing(9)
+        data_layout.addWidget(self._option_title("시장 데이터"))
+        data_description = QLabel(
+            "다운로드하면 yfinance에서 TQQQ와 SOXL 최신 일봉을 받아옵니다."
+        )
+        data_description.setObjectName("settingsDescription")
+        data_description.setWordWrap(True)
+        data_layout.addWidget(data_description)
+
+        self.data_status = QLabel()
+        self.data_status.setObjectName("dataStatus")
+        self.data_status.setWordWrap(True)
+        data_layout.addWidget(self.data_status)
+
+        self.download_button = QPushButton("새 데이터 다운로드")
+        self.download_button.setObjectName("downloadButton")
+        self.download_button.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.download_button.setMinimumHeight(38)
+        self.download_button.clicked.connect(self._download_data)
+        data_layout.addWidget(self.download_button)
+        scroll_layout.addWidget(data_card)
+
+        graph_card = QFrame()
+        graph_card.setObjectName("settingsCard")
+        graph_layout = QVBoxLayout(graph_card)
+        graph_layout.setContentsMargins(16, 14, 16, 16)
+        graph_layout.setSpacing(9)
+        graph_layout.addWidget(self._option_title("생성되는 그래프 종류"))
+        graph_description = QLabel(
+            "여러 항목을 선택하면 한 이미지 안에 항목별 그래프가 함께 생성됩니다."
+        )
+        graph_description.setObjectName("settingsDescription")
+        graph_description.setWordWrap(True)
+        graph_layout.addWidget(graph_description)
+
+        graph_row = QHBoxLayout()
+        graph_row.setSpacing(8)
+        selected_graph_types = set(normalize_graph_types(graph_types))
+        self.graph_type_buttons: dict[str, QPushButton] = {}
+        for graph_type, label in GRAPH_TYPE_OPTIONS:
+            button = QPushButton(label)
+            button.setObjectName("graphTypeOption")
+            button.setCheckable(True)
+            button.setChecked(graph_type in selected_graph_types)
+            button.setCursor(Qt.CursorShape.PointingHandCursor)
+            button.setMinimumHeight(42)
+            button.clicked.connect(
+                lambda _checked=False, key=graph_type: self._graph_type_toggled(key)
+            )
+            self.graph_type_buttons[graph_type] = button
+            graph_row.addWidget(button, 1)
+        graph_layout.addLayout(graph_row)
+        scroll_layout.addWidget(graph_card)
+
+        theme_card = QFrame()
+        theme_card.setObjectName("settingsCard")
+        theme_layout = QVBoxLayout(theme_card)
+        theme_layout.setContentsMargins(16, 14, 16, 16)
+        theme_layout.setSpacing(9)
+        theme_layout.addWidget(self._option_title("지지하는 정당"))
+
+        theme_row = QHBoxLayout()
+        theme_row.setSpacing(10)
+        self.theme_group = QButtonGroup(self)
+        self.blue_theme_button = QPushButton("더불어민주당")
+        self.red_theme_button = QPushButton("국민의힘")
+        for button, object_name, theme_name in (
+            (self.blue_theme_button, "blueThemeOption", "blue"),
+            (self.red_theme_button, "redThemeOption", "red"),
+        ):
+            button.setObjectName(object_name)
+            button.setCheckable(True)
+            button.setCursor(Qt.CursorShape.PointingHandCursor)
+            button.setMinimumHeight(42)
+            button.clicked.connect(
+                lambda _checked=False, selected=theme_name: self.themeChanged.emit(
+                    selected
+                )
+            )
+            self.theme_group.addButton(button)
+            theme_row.addWidget(button, 1)
+        theme_layout.addLayout(theme_row)
+        if normalized_theme_name(current_theme) == "red":
+            self.red_theme_button.setChecked(True)
+        else:
+            self.blue_theme_button.setChecked(True)
+        scroll_layout.addWidget(theme_card)
+
+        self.individual_csv_checkbox = QCheckBox("개별 전략의 CSV 출력")
+        self.individual_csv_checkbox.setObjectName("individualCsv")
+        self.individual_csv_checkbox.setChecked(export_individual_csv)
+        self.individual_csv_checkbox.toggled.connect(self.individualCsvChanged.emit)
+        scroll_layout.addWidget(self.individual_csv_checkbox)
+        scroll_layout.addStretch()
+
+        self.settings_scroll.setWidget(scroll_content)
+        layout.addWidget(self.settings_scroll, 1)
+
+        self.close_button = QPushButton("닫기")
+        self.close_button.setObjectName("secondaryButton")
+        self.close_button.setMinimumHeight(38)
+        self.close_button.clicked.connect(self.accept)
+        layout.addWidget(self.close_button)
+        self._update_data_status()
+
+    @staticmethod
+    def _option_title(text: str) -> QLabel:
+        label = QLabel(text)
+        label.setObjectName("dialogSectionLabel")
+        return label
+
+    def _graph_type_toggled(self, _graph_type: str) -> None:
+        selected = tuple(
+            key
+            for key, _label in GRAPH_TYPE_OPTIONS
+            if self.graph_type_buttons[key].isChecked()
+        )
+        if not selected:
+            self.graph_type_buttons[_graph_type].setChecked(True)
+            selected = (_graph_type,)
+        self.graphTypesChanged.emit(selected)
+
+    def _update_data_status(self) -> None:
+        status_lines = [f"데이터 폴더: {market_data_directory()}"]
+        for ticker in MARKET_TICKERS:
+            try:
+                start, end = market_data_date_range(ticker)
+                status_lines.append(
+                    f"{ticker}: {start.toString('yyyy.MM.dd')} ~ "
+                    f"{end.toString('yyyy.MM.dd')}"
+                )
+            except (FileNotFoundError, KeyError, ValueError, OSError):
+                status_lines.append(f"{ticker}: 데이터 없음")
+        self.data_status.setText("\n".join(status_lines))
+
+    def _download_is_running(self) -> bool:
+        return self.download_worker is not None and self.download_worker.isRunning()
+
+    def _download_data(self) -> None:
+        if self._download_is_running():
+            return
+        self.download_button.setEnabled(False)
+        self.download_button.setText("TQQQ · SOXL 다운로드 중…")
+        self.close_button.setEnabled(False)
+        self.data_status.setText(
+            f"데이터 폴더: {market_data_directory()}\n새 데이터를 다운로드하고 있습니다."
+        )
+
+        self.download_worker = MarketDataDownloadWorker(self)
+        self.download_worker.succeeded.connect(self._download_succeeded)
+        self.download_worker.failed.connect(self._download_failed)
+        self.download_worker.finished.connect(self._download_finished)
+        self.download_worker.start()
+
+    def _download_succeeded(self, paths: list[Path]) -> None:
+        self._update_data_status()
+        self.dataUpdated.emit()
+        QMessageBox.information(
+            self,
+            "데이터 다운로드 완료",
+            "TQQQ와 SOXL 시장 데이터를 갱신했습니다.\n\n"
+            + "\n".join(str(path) for path in paths),
+        )
+
+    def _download_failed(self, message: str) -> None:
+        self._update_data_status()
+        QMessageBox.critical(
+            self,
+            "데이터 다운로드 오류",
+            f"시장 데이터를 갱신하지 못했습니다.\n\n{message}",
+        )
+
+    def _download_finished(self) -> None:
+        self.download_button.setEnabled(True)
+        self.download_button.setText("새로운 데이터 다운로드")
+        self.close_button.setEnabled(True)
+        if self.download_worker is not None:
+            self.download_worker.deleteLater()
+            self.download_worker = None
+
+    def accept(self) -> None:
+        if not self._download_is_running():
+            super().accept()
+
+    def reject(self) -> None:
+        if self._download_is_running():
+            QMessageBox.information(
+                self,
+                "데이터 다운로드 중",
+                "다운로드가 끝난 뒤 설정 창을 닫아 주세요.",
+            )
+            return
+        super().reject()
+
+    def closeEvent(self, event) -> None:  # type: ignore[no-untyped-def]
+        if self._download_is_running():
+            QMessageBox.information(
+                self,
+                "데이터 다운로드 중",
+                "다운로드가 끝난 뒤 설정 창을 닫아 주세요.",
+            )
+            event.ignore()
+            return
+        event.accept()
+
+
 @dataclass(frozen=True)
 class BacktestSeries:
     product: str
     method: TradeMethod
     constants: Constants
     initial_capital: int
-    start_date: str
-    end_date: str
-
-    def chart_label(self, position: int) -> str:
-        return (
-            f"#{position} {self.product} {self.method.name} "
-            f"(${self.initial_capital:,.0f})"
-        )
+    label: str
+    color: str
 
     def detail_text(self) -> str:
         compound = self.constants.compound
         timing = "실시간" if compound.is_realtime else "회차"
         return (
-            f"기간: {self.start_date} ~ {self.end_date}\n"
+            f"그래프: {self.label} ({self.color.upper()})\n"
             f"초기 자본: ${self.initial_capital:,}\n"
             f"star: {self.constants.star_reference:g}, "
             f"sell: {self.constants.sell_reference:g}, "
@@ -324,17 +927,25 @@ class BacktestWorker(QThread):
         self,
         series_list: list[BacktestSeries],
         output_directory: Path,
+        start_date: str,
+        end_date: str,
+        graph_types: tuple[str, ...],
+        export_individual_csv: bool,
         parent: QWidget | None = None,
     ) -> None:
         super().__init__(parent)
         self.series_list = list(series_list)
         self.output_directory = output_directory
+        self.start_date = start_date
+        self.end_date = end_date
+        self.graph_types = normalize_graph_types(graph_types)
+        self.export_individual_csv = export_individual_csv
 
     def run(self) -> None:
         try:
             self.output_directory.mkdir(parents=True, exist_ok=True)
-            timestamp = datetime.now().strftime("%Y%m%d_%H%M%S")
-            graph_path = self.output_directory / f"comparison_{timestamp}.png"
+            output_stem = next_output_stem(self.output_directory)
+            graph_base_path = self.output_directory / f"{output_stem}.png"
             chart_results: dict[str, Any] = {}
             csv_paths: list[Path] = []
             summaries: list[dict[str, Any]] = []
@@ -344,11 +955,7 @@ class BacktestWorker(QThread):
                 self.statusChanged.emit(
                     f"{position}/{total} · {series.product} {series.method.name} 계산 중…"
                 )
-                csv_path = (
-                    resource_directory()
-                    / "market_data"
-                    / f"{series.product}_daily.csv"
-                )
+                csv_path = market_data_path(series.product)
                 if not csv_path.is_file():
                     raise FileNotFoundError(
                         f"시세 데이터 파일을 찾지 못했습니다: {csv_path}"
@@ -362,7 +969,7 @@ class BacktestWorker(QThread):
                     quantity=0,
                     average_price=0,
                     t=0,
-                    buy_unit=calculate_buy_unit(csv_path, series.start_date),
+                    buy_unit=calculate_buy_unit(csv_path, self.start_date),
                     mode="normal",
                 )
                 case_name = f"series_{position}"
@@ -376,20 +983,18 @@ class BacktestWorker(QThread):
                 )
                 all_results = run_backtest(
                     tests=[case],
-                    start_date=series.start_date,
-                    end_date=series.end_date,
+                    start_date=self.start_date,
+                    end_date=self.end_date,
                 )
                 state, result = all_results[case_name][series.method.name]
-                label = series.chart_label(position)
-                chart_results[label] = result
+                label = series.label
+                chart_results[label] = (result, series.color)
 
-                csv_name = (
-                    f"{position:02d}_{series.product}_{series.method.key}_"
-                    f"{series.start_date}_{series.end_date}_{timestamp}.csv"
-                )
-                csv_output_path = self.output_directory / csv_name
-                export_csv(result, csv_output_path)
-                csv_paths.append(csv_output_path)
+                if self.export_individual_csv:
+                    csv_name = f"{output_stem}_graph{position}.csv"
+                    csv_output_path = self.output_directory / csv_name
+                    export_csv(result, csv_output_path)
+                    csv_paths.append(csv_output_path)
                 summaries.append(
                     {
                         "label": label,
@@ -399,11 +1004,18 @@ class BacktestWorker(QThread):
                 )
 
             self.statusChanged.emit("비교 그래프를 만드는 중…")
-            export_comparison_graph(chart_results, graph_path)
+            graph_paths: list[Path] = []
+            for graph_type, graph_path in comparison_graph_paths(
+                graph_base_path,
+                self.graph_types,
+            ):
+                export_comparison_graph(chart_results, graph_path, graph_type)
+                graph_paths.append(graph_path)
             self.succeeded.emit(
                 {
                     "count": total,
-                    "graph_path": graph_path,
+                    "graph_path": "\n".join(str(path) for path in graph_paths),
+                    "graph_paths": graph_paths,
                     "csv_paths": csv_paths,
                     "summaries": summaries,
                 }
@@ -413,19 +1025,34 @@ class BacktestWorker(QThread):
 
 
 class MainWindow(QMainWindow):
-    def __init__(self) -> None:
+    def __init__(
+        self,
+        theme_name: str = DEFAULT_THEME,
+        graph_types: tuple[str, ...] = DEFAULT_GRAPH_TYPES,
+        export_individual_csv: bool = False,
+    ) -> None:
         super().__init__()
         self.worker: BacktestWorker | None = None
         self.queued_series: list[BacktestSeries] = []
         self.queue_chips: list[tuple[BacktestSeries, QFrame]] = []
+        self.current_constants = Constants(15, 15, 40, CompoundMode(0, True))
+        self.initial_capital = INITIAL_CAPITAL
+        self.auto_constants_enabled = True
+        self.graph_color = DEFAULT_GRAPH_COLORS[0]
+        self._last_suggested_label = ""
+        self.theme_name = normalized_theme_name(theme_name)
+        self.graph_types = normalize_graph_types(graph_types)
+        self.export_individual_csv = bool(export_individual_csv)
 
         self.setWindowTitle(APP_TITLE)
         self.setMinimumSize(980, 680)
         self.resize(1080, 730)
         self._build_ui()
-        self._apply_style()
+        self.apply_theme(self.theme_name)
         self._connect_signals()
         self._apply_recommended_constants()
+        self._update_graph_label_suggestion()
+        self._refresh_color_button()
 
     def _build_ui(self) -> None:
         central = QWidget()
@@ -444,6 +1071,11 @@ class MainWindow(QMainWindow):
         title.setObjectName("appTitle")
         title_row.addWidget(title)
         title_row.addStretch()
+        self.settings_button = QPushButton("⚙  설정")
+        self.settings_button.setObjectName("settingsButton")
+        self.settings_button.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.settings_button.setMinimumHeight(36)
+        title_row.addWidget(self.settings_button)
         sheet_layout.addLayout(title_row)
 
         upper = QHBoxLayout()
@@ -453,7 +1085,7 @@ class MainWindow(QMainWindow):
         divider.setFrameShape(QFrame.Shape.VLine)
         divider.setObjectName("divider")
         upper.addWidget(divider)
-        upper.addWidget(self._build_constants_panel(), 7)
+        upper.addWidget(self._build_series_panel(), 7)
         sheet_layout.addLayout(upper, 1)
 
         sheet_layout.addWidget(self._build_queue_panel())
@@ -478,9 +1110,13 @@ class MainWindow(QMainWindow):
         self.version_combo = QComboBox()
         self.version_combo.setObjectName("versionCombo")
         self.version_combo.setMinimumHeight(47)
+        self.version_combo.setMaxVisibleItems(6)
+        self.version_combo.view().setVerticalScrollBarPolicy(
+            Qt.ScrollBarPolicy.ScrollBarAsNeeded
+        )
         for strategy in STRATEGIES:
             self.version_combo.addItem(strategy.name, strategy)
-        self.version_combo.setCurrentIndex(len(STRATEGIES) - 1)
+        self.version_combo.setCurrentIndex(STRATEGIES.index(IB4))
         layout.addWidget(self.version_combo)
 
         self.description_label = QLabel()
@@ -523,89 +1159,48 @@ class MainWindow(QMainWindow):
 
         return panel
 
-    def _build_constants_panel(self) -> QWidget:
+    def _build_series_panel(self) -> QWidget:
         panel = QWidget()
         layout = QVBoxLayout(panel)
         layout.setContentsMargins(0, 0, 0, 0)
         layout.setSpacing(10)
 
-        layout.addWidget(self._section_label("상수", bold=True))
-        constants_grid = QGridLayout()
-        constants_grid.setHorizontalSpacing(30)
-        constants_grid.setVerticalSpacing(8)
+        layout.addWidget(self._section_label("그래프 설정", bold=True))
 
-        star_box = QWidget()
-        star_layout = QVBoxLayout(star_box)
-        star_layout.setContentsMargins(0, 0, 0, 0)
-        star_layout.setSpacing(4)
-        star_layout.addWidget(self._field_label("별 기준값"))
-        self.star_slider = ValueSlider(0, 40, 15, step=1, integer=True)
-        star_layout.addWidget(self.star_slider)
-        constants_grid.addWidget(star_box, 0, 0)
+        graph_row = QHBoxLayout()
+        graph_row.setSpacing(12)
+        name_box = QVBoxLayout()
+        name_box.setSpacing(4)
+        name_box.addWidget(self._field_label("그래프 이름"))
+        self.graph_label_input = QLineEdit()
+        self.graph_label_input.setObjectName("graphLabel")
+        self.graph_label_input.setPlaceholderText("범례에 표시할 이름")
+        self.graph_label_input.setMaxLength(80)
+        self.graph_label_input.setMinimumHeight(40)
+        name_box.addWidget(self.graph_label_input)
+        graph_row.addLayout(name_box, 1)
 
-        sell_box = QWidget()
-        sell_layout = QVBoxLayout(sell_box)
-        sell_layout.setContentsMargins(0, 0, 0, 0)
-        sell_layout.setSpacing(4)
-        sell_layout.addWidget(self._field_label("지정가 매도 기준값"))
-        self.sell_slider = ValueSlider(0, 50, 15, step=1, integer=True)
-        sell_layout.addWidget(self.sell_slider)
-        constants_grid.addWidget(sell_box, 0, 1)
+        color_box = QVBoxLayout()
+        color_box.setSpacing(4)
+        color_box.addWidget(self._field_label("그래프 색상"))
+        self.color_button = QPushButton()
+        self.color_button.setObjectName("colorButton")
+        self.color_button.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.color_button.setMinimumSize(145, 40)
+        color_box.addWidget(self.color_button)
+        graph_row.addLayout(color_box)
+        layout.addLayout(graph_row)
 
-        division_box = QWidget()
-        division_layout = QVBoxLayout(division_box)
-        division_layout.setContentsMargins(0, 0, 0, 0)
-        division_layout.setSpacing(4)
-        division_layout.addWidget(self._field_label("분할수"))
-        self.division_slider = ValueSlider(8, 80, 40, step=4, integer=True)
-        division_layout.addWidget(self.division_slider)
-        constants_grid.addWidget(division_box, 1, 0)
-
-        capital_box = QWidget()
-        capital_layout = QVBoxLayout(capital_box)
-        capital_layout.setContentsMargins(0, 0, 0, 0)
-        capital_layout.setSpacing(4)
-        capital_layout.addWidget(self._field_label("초기 자본"))
-        self.capital_slider = ValueSlider(
-            10_000,
-            200_000,
-            INITIAL_CAPITAL,
-            step=10_000,
-            integer=True,
-            prefix="$",
-            thousands=True,
-            label_width=100,
-        )
-        capital_layout.addWidget(self.capital_slider)
-        constants_grid.addWidget(capital_box, 1, 1)
-
-        compound_box = QWidget()
-        compound_box.setMinimumHeight(96)
-        compound_layout = QVBoxLayout(compound_box)
-        compound_layout.setContentsMargins(0, 0, 0, 0)
-        compound_layout.setSpacing(4)
-        compound_layout.addWidget(self._field_label("복리"))
-        self.compound_selector = CompoundSelector()
-        compound_layout.addWidget(self.compound_selector)
-        constants_grid.addWidget(compound_box, 2, 0, 1, 2)
-
-        constants_grid.setColumnStretch(0, 1)
-        constants_grid.setColumnStretch(1, 1)
-        layout.addLayout(constants_grid)
-
-        layout.addSpacing(8)
-        self.auto_constants = QCheckBox("전략 변경 시 추천 상수값 자동 반영")
-        self.auto_constants.setObjectName("autoConstants")
-        self.auto_constants.setChecked(True)
-        auto_constants_row = QHBoxLayout()
-        auto_constants_row.setContentsMargins(2, 0, 0, 0)
-        auto_constants_row.addWidget(self.auto_constants)
-        auto_constants_row.addStretch()
-        layout.addLayout(auto_constants_row)
+        layout.addSpacing(3)
+        layout.addWidget(self._section_label("백테스트 기간"))
 
         date_row = QHBoxLayout()
-        date_row.setSpacing(28)
-        market_start, market_end = market_data_date_range("TQQQ")
+        date_row.setSpacing(14)
+        try:
+            market_start, market_end = market_data_date_range("TQQQ")
+        except (FileNotFoundError, KeyError, ValueError, OSError):
+            market_start = QDate.currentDate()
+            market_end = market_start
         start_box = QVBoxLayout()
         start_box.setSpacing(4)
         start_box.addWidget(self._field_label("시작일"))
@@ -619,8 +1214,50 @@ class MainWindow(QMainWindow):
         self.end_date = self._date_edit(market_end, market_start, market_end)
         end_box.addWidget(self.end_date)
         date_row.addLayout(end_box)
-        date_row.addStretch()
         layout.addLayout(date_row)
+
+        period_row = QHBoxLayout()
+        period_row.setSpacing(7)
+        period_row.addStretch()
+        self.one_year_button = QPushButton("최근 1년")
+        self.three_year_button = QPushButton("최근 3년")
+        self.major_drawdown_button = QPushButton("대하락장")
+        self.major_drawdown_button.setToolTip(
+            "TQQQ 최대 1년 이상 하락 구간: 2021-11-19 ~ 2022-12-28"
+        )
+        self.all_period_button = QPushButton("전체 기간")
+        for button in (
+            self.one_year_button,
+            self.three_year_button,
+            self.major_drawdown_button,
+            self.all_period_button,
+        ):
+            button.setObjectName("periodButton")
+            button.setCursor(Qt.CursorShape.PointingHandCursor)
+            button.setMinimumHeight(31)
+            period_row.addWidget(button)
+        layout.addLayout(period_row)
+
+        layout.addSpacing(5)
+        constants_heading = QHBoxLayout()
+        constants_heading.addWidget(self._section_label("상수"))
+        constants_heading.addStretch()
+        self.edit_constants_button = QPushButton("상수 편집")
+        self.edit_constants_button.setObjectName("constantsEditButton")
+        self.edit_constants_button.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.edit_constants_button.setMinimumHeight(34)
+        constants_heading.addWidget(self.edit_constants_button)
+        layout.addLayout(constants_heading)
+
+        constants_card = QFrame()
+        constants_card.setObjectName("constantsSummaryCard")
+        constants_card_layout = QVBoxLayout(constants_card)
+        constants_card_layout.setContentsMargins(13, 10, 13, 10)
+        self.constants_summary = QLabel()
+        self.constants_summary.setObjectName("constantsSummary")
+        self.constants_summary.setWordWrap(True)
+        constants_card_layout.addWidget(self.constants_summary)
+        layout.addWidget(constants_card)
         layout.addStretch(1)
         return panel
 
@@ -649,8 +1286,8 @@ class MainWindow(QMainWindow):
         self.history_scroll.setVerticalScrollBarPolicy(
             Qt.ScrollBarPolicy.ScrollBarAsNeeded
         )
-        self.history_scroll.setMinimumHeight(76)
-        self.history_scroll.setMaximumHeight(76)
+        self.history_scroll.setMinimumHeight(96)
+        self.history_scroll.setMaximumHeight(96)
 
         self.history_widget = QWidget()
         self.history_layout = QGridLayout(self.history_widget)
@@ -667,7 +1304,14 @@ class MainWindow(QMainWindow):
     def _connect_signals(self) -> None:
         self.version_combo.currentIndexChanged.connect(self._selection_changed)
         self.product_group.idClicked.connect(lambda _button_id: self._selection_changed())
+        self.settings_button.clicked.connect(self._open_settings)
         self.browse_button.clicked.connect(self._browse_output_directory)
+        self.color_button.clicked.connect(self._choose_graph_color)
+        self.edit_constants_button.clicked.connect(self._edit_constants)
+        self.one_year_button.clicked.connect(lambda: self._set_recent_period(1))
+        self.three_year_button.clicked.connect(lambda: self._set_recent_period(3))
+        self.major_drawdown_button.clicked.connect(self._set_major_drawdown_period)
+        self.all_period_button.clicked.connect(self._set_full_period)
         self.add_button.clicked.connect(self._add_current_series)
         self.run_button.clicked.connect(self._start_backtest)
         self._update_description()
@@ -684,8 +1328,8 @@ class MainWindow(QMainWindow):
         label.setObjectName("fieldLabel")
         return label
 
-    @staticmethod
     def _date_edit(
+        self,
         date: QDate,
         minimum_date: QDate,
         maximum_date: QDate,
@@ -693,18 +1337,25 @@ class MainWindow(QMainWindow):
         editor = QDateEdit(date)
         editor.setObjectName("dateEdit")
         editor.setCalendarPopup(True)
-        calendar = editor.calendarWidget()
-        sunday_format = QTextCharFormat()
-        sunday_format.setForeground(QColor("#01497c"))
-        saturday_format = QTextCharFormat()
-        saturday_format.setForeground(QColor("#2a6f97"))
-        calendar.setWeekdayTextFormat(Qt.DayOfWeek.Sunday, sunday_format)
-        calendar.setWeekdayTextFormat(Qt.DayOfWeek.Saturday, saturday_format)
+        self._apply_calendar_theme(editor)
         editor.setDisplayFormat("yyyy.MM.dd")
         editor.setMinimumDate(minimum_date)
         editor.setMaximumDate(maximum_date)
         editor.setMinimumHeight(40)
         return editor
+
+    def _apply_calendar_theme(self, editor: QDateEdit) -> None:
+        calendar = editor.calendarWidget()
+        sunday_format = QTextCharFormat()
+        sunday_format.setForeground(
+            QColor(themed_color("#01497c", self.theme_name))
+        )
+        saturday_format = QTextCharFormat()
+        saturday_format.setForeground(
+            QColor(themed_color("#2a6f97", self.theme_name))
+        )
+        calendar.setWeekdayTextFormat(Qt.DayOfWeek.Sunday, sunday_format)
+        calendar.setWeekdayTextFormat(Qt.DayOfWeek.Saturday, saturday_format)
 
     def _selected_method(self) -> TradeMethod:
         return self.version_combo.currentData()
@@ -713,22 +1364,195 @@ class MainWindow(QMainWindow):
         button = self.product_group.checkedButton()
         return button.text() if button is not None else "TQQQ"
 
+    def _open_settings(self) -> None:
+        dialog = SettingsDialog(
+            self.theme_name,
+            self.graph_types,
+            self.export_individual_csv,
+            self,
+        )
+        dialog.dataUpdated.connect(self._market_data_updated)
+        dialog.themeChanged.connect(self._settings_theme_changed)
+        dialog.graphTypesChanged.connect(self._settings_graph_types_changed)
+        dialog.individualCsvChanged.connect(self._settings_individual_csv_changed)
+        dialog.exec()
+
+    def _settings_theme_changed(self, theme_name: str) -> None:
+        theme_name = normalized_theme_name(theme_name)
+        if theme_name != self.theme_name:
+            self.apply_theme(theme_name)
+        settings = QSettings(SETTINGS_ORGANIZATION, APP_TITLE)
+        settings.setValue("theme", theme_name)
+        settings.sync()
+
+    def _settings_graph_types_changed(self, graph_types) -> None:
+        self.graph_types = normalize_graph_types(graph_types)
+        settings = QSettings(SETTINGS_ORGANIZATION, APP_TITLE)
+        settings.setValue("graph_types", list(self.graph_types))
+        settings.sync()
+
+    def _settings_individual_csv_changed(self, enabled: bool) -> None:
+        self.export_individual_csv = bool(enabled)
+        settings = QSettings(SETTINGS_ORGANIZATION, APP_TITLE)
+        settings.setValue("export_individual_csv", self.export_individual_csv)
+        settings.sync()
+
+    def _market_data_updated(self) -> None:
+        self._reset_market_date_range(self._selected_product(), show_error=False)
+
     def _selection_changed(self) -> None:
         self._update_description()
-        if self.auto_constants.isChecked():
+        if self.auto_constants_enabled:
             self._apply_recommended_constants()
+        self._update_graph_label_suggestion()
 
     def _update_description(self) -> None:
         method = self._selected_method()
-        description = STRATEGY_DESCRIPTIONS.get(method.key, method.description)
-        self.description_label.setText(f"— {description} —")
+        self.description_label.setText(f"— {method.description} —")
 
     def _apply_recommended_constants(self) -> None:
         defaults = get_default_constants(self._selected_product(), self._selected_method())
-        self.star_slider.set_value(defaults.star_reference)
-        self.sell_slider.set_value(defaults.sell_reference)
-        self.division_slider.set_value(defaults.division_count)
-        self.compound_selector.set_value(defaults.compound)
+        self.current_constants = Constants(
+            star_reference=defaults.star_reference,
+            sell_reference=defaults.sell_reference,
+            division_count=defaults.division_count,
+            compound=CompoundMode(
+                defaults.compound.ratio,
+                defaults.compound.is_realtime,
+            ),
+        )
+        self._update_constants_summary()
+
+    def _update_constants_summary(self) -> None:
+        constants = self.current_constants
+        compound = constants.compound
+        if compound.ratio == 0:
+            compound_text = "없음"
+        else:
+            timing = "실시간" if compound.is_realtime else "회차"
+            compound_text = f"{compound.ratio * 100:g}% · {timing}"
+        self.constants_summary.setText(
+            f"별 지점 {constants.star_reference:g}% · "
+            f"매도 기준 {constants.sell_reference:g}% · "
+            f"분할수 {constants.division_count} · "
+            f"복리 {compound_text} · "
+            f"초기 자본 ${self.initial_capital:,}"
+        )
+
+    def _edit_constants(self) -> None:
+        dialog = ConstantsDialog(
+            constants=self.current_constants,
+            initial_capital=self.initial_capital,
+            recommended_constants=get_default_constants(
+                self._selected_product(),
+                self._selected_method(),
+            ),
+            auto_recommendation=self.auto_constants_enabled,
+            parent=self,
+        )
+        if dialog.exec() != QDialog.DialogCode.Accepted:
+            return
+        self.current_constants = dialog.constants()
+        self.initial_capital = dialog.initial_capital()
+        self.auto_constants_enabled = dialog.auto_recommendation_enabled()
+        self._update_constants_summary()
+
+    def _choose_graph_color(self) -> None:
+        dialog = GraphColorDialog(
+            self.graph_color,
+            [series.color for series in self.queued_series],
+            self,
+        )
+        if dialog.exec() == QDialog.DialogCode.Accepted:
+            self.graph_color = dialog.selected_color()
+            self._refresh_color_button()
+
+    def _refresh_color_button(self) -> None:
+        color = QColor(self.graph_color)
+        foreground = "#ffffff" if color.lightness() < 135 else "#20252a"
+        self.color_button.setText(f"●  {color.name().upper()}")
+        self.color_button.setStyleSheet(
+            f"background: {color.name()}; color: {foreground}; "
+            "border: 2px solid #34373a; border-radius: 3px; "
+            "font-weight: 700; padding: 5px 10px;"
+        )
+
+    def _reset_market_date_range(
+        self,
+        product: str,
+        *,
+        show_error: bool = True,
+    ) -> None:
+        try:
+            market_start, market_end = market_data_date_range(product)
+        except (FileNotFoundError, KeyError, ValueError, OSError) as exc:
+            today = QDate.currentDate()
+            self.start_date.setDateRange(today, today)
+            self.end_date.setDateRange(today, today)
+            if show_error:
+                QMessageBox.warning(
+                    self,
+                    "시장 데이터 없음",
+                    f"{product} 시장 데이터를 읽을 수 없습니다.\n\n{exc}\n\n"
+                    "우상단 설정에서 '새로운 데이터 다운로드'를 눌러 주세요.",
+                )
+            return
+        self.start_date.setDateRange(market_start, market_end)
+        self.end_date.setDateRange(market_start, market_end)
+        self.start_date.setDate(market_start)
+        self.end_date.setDate(market_end)
+
+    def _set_recent_period(self, years: int) -> None:
+        market_start = self.start_date.minimumDate()
+        market_end = self.end_date.maximumDate()
+        start = market_end.addYears(-years)
+        if start < market_start:
+            start = market_start
+        self.start_date.setDate(start)
+        self.end_date.setDate(market_end)
+
+    def _set_full_period(self) -> None:
+        self.start_date.setDate(self.start_date.minimumDate())
+        self.end_date.setDate(self.end_date.maximumDate())
+
+    def _set_major_drawdown_period(self) -> None:
+        """Select TQQQ's largest drawdown lasting at least one year."""
+        market_start = self.start_date.minimumDate()
+        market_end = self.end_date.maximumDate()
+        start = max(MAJOR_DRAWDOWN_START, market_start)
+        end = min(MAJOR_DRAWDOWN_END, market_end)
+        if start > end:
+            start = market_start
+            end = market_end
+        self.start_date.setDate(start)
+        self.end_date.setDate(end)
+
+    def _suggested_graph_label(self) -> str:
+        return f"{self._selected_product()} · {self._selected_method().name}"
+
+    def _next_available_label(self, base: str) -> str:
+        existing = {series.label.casefold() for series in self.queued_series}
+        if base.casefold() not in existing:
+            return base
+        suffix = 2
+        while f"{base} ({suffix})".casefold() in existing:
+            suffix += 1
+        return f"{base} ({suffix})"
+
+    def _update_graph_label_suggestion(self, *, force: bool = False) -> None:
+        current = self.graph_label_input.text().strip()
+        if force or not current or current == self._last_suggested_label:
+            suggestion = self._next_available_label(self._suggested_graph_label())
+            self.graph_label_input.setText(suggestion)
+            self._last_suggested_label = suggestion
+
+    def _select_next_graph_color(self) -> None:
+        used = {QColor(series.color).name() for series in self.queued_series}
+        self.graph_color = next(
+            (color for color in DEFAULT_GRAPH_COLORS if color not in used),
+            DEFAULT_GRAPH_COLORS[len(self.queued_series) % len(DEFAULT_GRAPH_COLORS)],
+        )
+        self._refresh_color_button()
 
     def _browse_output_directory(self) -> None:
         selected = QFileDialog.getExistingDirectory(
@@ -740,23 +1564,27 @@ class MainWindow(QMainWindow):
             self.output_path.setText(selected)
 
     def _build_series(self) -> BacktestSeries:
-        if self.start_date.date() > self.end_date.date():
-            raise ValueError("시작일은 종료일보다 늦을 수 없습니다.")
+        label = self.graph_label_input.text().strip()
+        if not label:
+            raise ValueError("그래프 이름을 입력해 주세요.")
 
-        compound = self.compound_selector.value()
+        current = self.current_constants
         constants = Constants(
-            star_reference=float(self.star_slider.value()),
-            sell_reference=float(self.sell_slider.value()),
-            division_count=int(self.division_slider.value()),
-            compound=compound,
+            star_reference=current.star_reference,
+            sell_reference=current.sell_reference,
+            division_count=current.division_count,
+            compound=CompoundMode(
+                current.compound.ratio,
+                current.compound.is_realtime,
+            ),
         )
         return BacktestSeries(
             product=self._selected_product(),
             method=self._selected_method(),
             constants=constants,
-            initial_capital=int(self.capital_slider.value()),
-            start_date=self.start_date.date().toString("yyyyMMdd"),
-            end_date=self.end_date.date().toString("yyyyMMdd"),
+            initial_capital=self.initial_capital,
+            label=label,
+            color=QColor(self.graph_color).name(),
         )
 
     def _add_current_series(self) -> None:
@@ -766,8 +1594,23 @@ class MainWindow(QMainWindow):
             QMessageBox.warning(self, "입력 확인", str(exc))
             return
 
+        if any(
+            queued.label.casefold() == series.label.casefold()
+            for queued in self.queued_series
+        ):
+            QMessageBox.warning(
+                self,
+                "그래프 이름 확인",
+                "이미 목록에 있는 그래프 이름입니다. 다른 이름을 입력해 주세요.",
+            )
+            self.graph_label_input.setFocus()
+            self.graph_label_input.selectAll()
+            return
+
         self.queued_series.append(series)
         self._add_queue_item(series)
+        self._update_graph_label_suggestion(force=True)
+        self._select_next_graph_color()
 
     def _start_backtest(self) -> None:
         if self.worker is not None and self.worker.isRunning():
@@ -778,6 +1621,30 @@ class MainWindow(QMainWindow):
                 self,
                 "목록 확인",
                 "비교할 설정이 없습니다. 먼저 '목록에 추가'를 눌러 주세요.",
+            )
+            return
+
+        missing_products = sorted(
+            {
+                series.product
+                for series in self.queued_series
+                if not market_data_path(series.product).is_file()
+            }
+        )
+        if missing_products:
+            QMessageBox.warning(
+                self,
+                "시장 데이터 없음",
+                f"{', '.join(missing_products)} 시장 데이터가 없습니다.\n\n"
+                "우상단 설정에서 '새로운 데이터 다운로드'를 먼저 눌러 주세요.",
+            )
+            return
+
+        if self.start_date.date() > self.end_date.date():
+            QMessageBox.warning(
+                self,
+                "기간 확인",
+                "시작일은 종료일보다 늦을 수 없습니다.",
             )
             return
 
@@ -793,12 +1660,17 @@ class MainWindow(QMainWindow):
 
         self.run_button.setEnabled(False)
         self.add_button.setEnabled(False)
+        self.settings_button.setEnabled(False)
         self.history_scroll.setEnabled(False)
-        self.run_button.setText("비교 백테스트   실행 중…")
+        self.run_button.setText("비교 백테스트 실행 중…")
 
         self.worker = BacktestWorker(
             self.queued_series,
             output_directory,
+            self.start_date.date().toString("yyyyMMdd"),
+            self.end_date.date().toString("yyyyMMdd"),
+            self.graph_types,
+            self.export_individual_csv,
             self,
         )
         self.worker.succeeded.connect(self._backtest_succeeded)
@@ -811,13 +1683,18 @@ class MainWindow(QMainWindow):
             f"{item['label']}: ${item['final_value']:,.2f}"
             for item in result["summaries"]
         )
+        csv_message = (
+            f"항목별 CSV: {len(result['csv_paths'])}개"
+            if result["csv_paths"]
+            else "항목별 CSV: 생성하지 않음"
+        )
         QMessageBox.information(
             self,
             "비교 백테스트 완료",
             f"{result['count']}개 설정의 비교 그래프를 만들었습니다.\n\n"
             f"{summary_lines}\n\n"
             f"비교 그래프: {result['graph_path']}\n"
-            f"항목별 CSV: {len(result['csv_paths'])}개",
+            f"{csv_message}",
         )
 
     def _backtest_failed(self, message: str) -> None:
@@ -826,8 +1703,9 @@ class MainWindow(QMainWindow):
     def _worker_finished(self) -> None:
         self.run_button.setEnabled(True)
         self.add_button.setEnabled(True)
+        self.settings_button.setEnabled(True)
         self.history_scroll.setEnabled(True)
-        self.run_button.setText("백테스트   실행")
+        self.run_button.setText("백테스트 실행")
         if self.worker is not None:
             self.worker.deleteLater()
             self.worker = None
@@ -835,19 +1713,24 @@ class MainWindow(QMainWindow):
     def _add_queue_item(self, series: BacktestSeries) -> None:
         chip = QFrame()
         chip.setObjectName("historyChip")
-        chip.setMinimumHeight(25)
+        chip.setFixedHeight(34)
         chip.setSizePolicy(QSizePolicy.Policy.Maximum, QSizePolicy.Policy.Fixed)
         chip_layout = QHBoxLayout(chip)
-        chip_layout.setContentsMargins(9, 2, 4, 2)
-        chip_layout.setSpacing(5)
+        chip_layout.setContentsMargins(10, 5, 6, 5)
+        chip_layout.setSpacing(7)
 
-        label = QLabel(
-            f"{series.method.name} · {series.product} · ${series.initial_capital:,}"
+        color_swatch = QFrame()
+        color_swatch.setFixedSize(12, 12)
+        color_swatch.setStyleSheet(
+            f"background: {series.color}; border: 1px solid #34373a; "
+            "border-radius: 6px;"
         )
+        label = QLabel(series.label)
         label.setToolTip(series.detail_text())
-        remove_button = QPushButton("−")
+        remove_button = QToolButton()
+        remove_button.setText("×")
         remove_button.setObjectName("removeButton")
-        remove_button.setFixedSize(18, 18)
+        remove_button.setFixedSize(24, 24)
         remove_button.setToolTip("비교 그래프 목록에서 지우기")
         remove_button.clicked.connect(
             lambda _checked=False, item=chip, data=series: self._remove_queue_item(
@@ -855,6 +1738,7 @@ class MainWindow(QMainWindow):
             )
         )
 
+        chip_layout.addWidget(color_swatch)
         chip_layout.addWidget(label)
         chip_layout.addWidget(remove_button)
         self.queue_chips.append((series, chip))
@@ -894,6 +1778,18 @@ class MainWindow(QMainWindow):
             return
         event.accept()
 
+    def apply_theme(self, theme_name: str) -> None:
+        self.theme_name = normalized_theme_name(theme_name)
+        app = QApplication.instance()
+        if app is not None:
+            app.setProperty("themeName", self.theme_name)
+        self._apply_style()
+        for editor_name in ("start_date", "end_date"):
+            editor = getattr(self, editor_name, None)
+            if editor is not None:
+                self._apply_calendar_theme(editor)
+                editor.update()
+
     def _apply_style(self) -> None:
         checkmark_path = (resource_directory() / "assets" / "check.svg").as_posix()
         style_sheet = (
@@ -906,6 +1802,9 @@ class MainWindow(QMainWindow):
             }
             QWidget#central {
                 background: #c7dce8;
+            }
+            QDialog {
+                background: #dbe7ed;
             }
             QFrame#sheet {
                 background: #dbe7ed;
@@ -935,11 +1834,34 @@ class MainWindow(QMainWindow):
             QLabel#sliderValue {
                 font-size: 16px;
             }
+            QLabel#dialogTitle {
+                font-size: 21px;
+                font-weight: 700;
+            }
+            QLabel#dialogSectionLabel {
+                font-size: 15px;
+                font-weight: 700;
+            }
+            QLabel#mutedLabel {
+                color: #6b7074;
+                padding: 5px 2px;
+            }
+            QLabel#constantsSummary {
+                color: #30363b;
+                font-size: 14px;
+                line-height: 1.25;
+            }
+            QFrame#constantsSummaryCard {
+                background: #fffef7;
+                border: 1px solid #7b858b;
+                border-radius: 3px;
+            }
             QFrame#divider {
                 color: #cbc9bd;
                 max-width: 1px;
             }
-            QComboBox#versionCombo, QLineEdit#outputPath, QDateEdit#dateEdit {
+            QComboBox#versionCombo, QLineEdit#outputPath, QLineEdit#graphLabel,
+            QLineEdit#hexInput, QDateEdit#dateEdit {
                 background: #fffef7;
                 border: 2px solid #34373a;
                 border-radius: 2px;
@@ -988,6 +1910,38 @@ class MainWindow(QMainWindow):
             QPushButton#browseButton:hover {
                 background: #505459;
             }
+            QPushButton#settingsButton {
+                background: #fffef7;
+                color: #20252a;
+                border: 1px solid #34373a;
+                border-radius: 3px;
+                padding: 5px 12px;
+                font-weight: 700;
+            }
+            QPushButton#settingsButton:hover {
+                background: #89c2d9;
+            }
+            QPushButton#settingsButton:pressed {
+                color: #fffef7;
+                background: #2c7da0;
+            }
+            QPushButton#periodButton, QPushButton#constantsEditButton,
+            QPushButton#secondaryButton, QDialogButtonBox QPushButton {
+                background: #fffef7;
+                color: #20252a;
+                border: 1px solid #34373a;
+                border-radius: 3px;
+                padding: 5px 11px;
+            }
+            QPushButton#periodButton:hover, QPushButton#constantsEditButton:hover,
+            QPushButton#secondaryButton:hover, QDialogButtonBox QPushButton:hover {
+                background: #89c2d9;
+            }
+            QPushButton#periodButton:pressed, QPushButton#constantsEditButton:pressed,
+            QPushButton#secondaryButton:pressed, QDialogButtonBox QPushButton:pressed {
+                color: #fffef7;
+                background: #2c7da0;
+            }
             QPushButton#addButton {
                 background: #89c2d9;
                 color: #20252a;
@@ -1019,30 +1973,35 @@ class MainWindow(QMainWindow):
                 background: #89c2d9;
                 border: 2px solid #2d3134;
             }
-            QCheckBox#autoConstants {
+            QCheckBox#autoConstants, QCheckBox#individualCsv {
                 spacing: 9px;
                 padding: 3px 0 3px 2px;
             }
-            QCheckBox#autoConstants::indicator {
+            QCheckBox#autoConstants::indicator,
+            QCheckBox#individualCsv::indicator {
                 width: 16px;
                 height: 16px;
                 background: #fffef7;
                 border: 2px solid #468faf;
                 border-radius: 3px;
             }
-            QCheckBox#autoConstants::indicator:hover {
+            QCheckBox#autoConstants::indicator:hover,
+            QCheckBox#individualCsv::indicator:hover {
                 background: #a9d6e5;
                 border-color: #2c7da0;
             }
-            QCheckBox#autoConstants::indicator:checked {
+            QCheckBox#autoConstants::indicator:checked,
+            QCheckBox#individualCsv::indicator:checked {
                 background: #2c7da0;
                 border-color: #014f86;
                 image: url("__CHECKMARK_PATH__");
             }
-            QCheckBox#autoConstants::indicator:checked:hover {
+            QCheckBox#autoConstants::indicator:checked:hover,
+            QCheckBox#individualCsv::indicator:checked:hover {
                 background: #468faf;
             }
-            QCheckBox#autoConstants::indicator:checked:pressed {
+            QCheckBox#autoConstants::indicator:checked:pressed,
+            QCheckBox#individualCsv::indicator:checked:pressed {
                 background: #014f86;
             }
             QCalendarWidget QWidget#qt_calendar_navigationbar {
@@ -1104,6 +2063,83 @@ class MainWindow(QMainWindow):
                 margin: -9px 0;
                 border-radius: 12px;
             }
+            QScrollArea#settingsScroll,
+            QScrollArea#settingsScroll > QWidget > QWidget {
+                background: transparent;
+                border: none;
+            }
+            QFrame#settingsCard {
+                background: #fffef7;
+                border: 1px solid #7b858b;
+                border-radius: 4px;
+            }
+            QLabel#settingsDescription {
+                color: #464841;
+                font-size: 13px;
+            }
+            QLabel#dataStatus {
+                color: #30363b;
+                background: #dbe7ed;
+                border: 1px solid #89c2d9;
+                border-radius: 3px;
+                padding: 8px;
+            }
+            QPushButton#graphTypeOption {
+                background: #fffef7;
+                color: #20252a;
+                border: 2px solid #7b858b;
+                border-radius: 3px;
+                font-size: 14px;
+                font-weight: 700;
+            }
+            QPushButton#graphTypeOption:hover {
+                border-color: #2c7da0;
+                background: #a9d6e5;
+            }
+            QPushButton#graphTypeOption:checked {
+                background: #2c7da0;
+                color: #fffef7;
+                border-color: #014f86;
+            }
+            QPushButton#blueThemeOption, QPushButton#redThemeOption {
+                background: #fffef7;
+                color: #20252a;
+                border: 2px solid #7b858b;
+                border-radius: 3px;
+                font-size: 15px;
+                font-weight: 700;
+            }
+            QPushButton#blueThemeOption:hover {
+                border-color: rgb(44, 125, 160);
+            }
+            QPushButton#redThemeOption:hover {
+                border-color: #d52c34;
+            }
+            QPushButton#blueThemeOption:checked {
+                background: rgb(44, 125, 160);
+                color: #fffef7;
+                border-color: rgb(1, 79, 134);
+            }
+            QPushButton#redThemeOption:checked {
+                background: #d52c34;
+                color: #fffef7;
+                border-color: #8f1d24;
+            }
+            QPushButton#downloadButton {
+                color: #fffef7;
+                background: #2c7da0;
+                border: 1px solid #25282b;
+                border-radius: 3px;
+                padding: 6px 12px;
+                font-weight: 700;
+            }
+            QPushButton#downloadButton:hover {
+                background: #014f86;
+            }
+            QPushButton#downloadButton:disabled {
+                background: #497283;
+                color: #dedccf;
+            }
             QScrollArea#historyScroll {
                 background: #fffef7;
                 border: 2px solid #34373a;
@@ -1115,17 +2151,19 @@ class MainWindow(QMainWindow):
             QFrame#historyChip {
                 background: #dbe7ed;
                 border: 1px solid #468faf;
-                border-radius: 12px;
+                border-radius: 17px;
             }
-            QPushButton#removeButton {
+            QToolButton#removeButton {
                 color: #d52c34;
                 background: transparent;
                 border: 2px solid #d52c34;
                 border-radius: 12px;
-                font-size: 19px;
-                padding-bottom: 3px;
+                font-size: 18px;
+                font-weight: 700;
+                padding: 0;
+                margin: 0;
             }
-            QPushButton#removeButton:hover {
+            QToolButton#removeButton:hover {
                 color: white;
                 background: #d52c34;
             }
@@ -1149,15 +2187,32 @@ class MainWindow(QMainWindow):
             }
             """
         )
-        self.setStyleSheet(style_sheet.replace("__CHECKMARK_PATH__", checkmark_path))
+        style_sheet = style_sheet.replace("__CHECKMARK_PATH__", checkmark_path)
+        style_sheet = themed_style_sheet(style_sheet, self.theme_name)
+        app = QApplication.instance()
+        if app is not None:
+            app.setStyleSheet(style_sheet)
+        else:
+            self.setStyleSheet(style_sheet)
 
 
 def main() -> None:
     app = QApplication(sys.argv)
     app.setApplicationName(APP_TITLE)
+    app.setOrganizationName(SETTINGS_ORGANIZATION)
     font_family = load_application_fonts()
     app.setFont(QFont(font_family, 10, QFont.Weight.Normal))
-    window = MainWindow()
+    settings = QSettings(SETTINGS_ORGANIZATION, APP_TITLE)
+    theme_name = normalized_theme_name(str(settings.value("theme", DEFAULT_THEME)))
+    graph_types = normalize_graph_types(
+        settings.value("graph_types", list(DEFAULT_GRAPH_TYPES))
+    )
+    export_individual_csv = settings.value(
+        "export_individual_csv",
+        False,
+        type=bool,
+    )
+    window = MainWindow(theme_name, graph_types, export_individual_csv)
     window.show()
     sys.exit(app.exec())
 
