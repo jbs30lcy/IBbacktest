@@ -41,18 +41,25 @@ from PyQt6.QtWidgets import (
 from backtest import BacktestCase, calculate_buy_unit, run_backtest
 from get_data import MARKET_TICKERS, download_market_data
 from methods import (
+    ASTRA_1,
+    ASTRA_1_TREND_DAYS,
+    ASTRA_1_WEAK_BUY_RATIO,
+    HOLD,
     IB1,
     IB2_2,
     IB3,
     IB4,
+    IB4_20RBHalt,
+    IB4_20RBShalt,
     IB4_OHalt,
-    IB4_StrongHalt,
+    IB4_OShalt,
     IB4_WeakHalt,
-    IB4_esIntx2,
+    IB4_WeakShalt,
     IB4_intervalx2,
-    IB4_qsIntx2,
     IB4entiresell,
     IB4quartersell,
+    MISIN_1,
+    MISIN_2,
     get_default_constants,
 )
 from models import CompoundMode, Constants, State, TradeMethod
@@ -87,6 +94,7 @@ DEFAULT_GRAPH_COLORS = (
 FONT_REGULAR_FILE = "Pretendard-Regular.otf"
 FONT_BOLD_FILE = "Pretendard-Bold.otf"
 STRATEGIES = (
+    HOLD,
     IB1,
     IB2_2,
     IB3,
@@ -95,10 +103,14 @@ STRATEGIES = (
     IB4entiresell,
     IB4_WeakHalt,
     IB4_OHalt,
-    IB4_StrongHalt,
+    IB4_20RBHalt,
+    IB4_WeakShalt,
+    IB4_OShalt,
+    IB4_20RBShalt,
     IB4_intervalx2,
-    IB4_qsIntx2,
-    IB4_esIntx2,
+    ASTRA_1,
+    MISIN_1,
+    MISIN_2,
 )
 MAJOR_DRAWDOWN_START = QDate(2021, 11, 19)
 MAJOR_DRAWDOWN_END = QDate(2022, 12, 28)
@@ -193,6 +205,17 @@ def load_application_fonts() -> str:
             families.extend(QFontDatabase.applicationFontFamilies(font_id))
 
     return next((family for family in families if family == "Pretendard"), "Pretendard")
+
+
+def style_market_calendar(editor: QDateEdit, theme: str) -> None:
+    calendar = editor.calendarWidget()
+    for weekday, color in (
+        (Qt.DayOfWeek.Sunday, "#01497c"),
+        (Qt.DayOfWeek.Saturday, "#2a6f97"),
+    ):
+        text_format = QTextCharFormat()
+        text_format.setForeground(QColor(themed_color(color, theme)))
+        calendar.setWeekdayTextFormat(weekday, text_format)
 
 
 class EndpointSlider(QSlider):
@@ -522,6 +545,15 @@ class GraphColorDialog(QDialog):
         return self._selected_color.name()
 
 
+def astra_constants_summary(constants: Constants, capital: int) -> str:
+    budget = capital / constants.division_count
+    return (
+        f"분할수 {constants.division_count} · 초기 자본 ${capital:,}\n"
+        f"기본 매수액 ${budget:,.2f} · {ASTRA_1_TREND_DAYS}일선 아래 "
+        f"${budget * ASTRA_1_WEAK_BUY_RATIO:,.2f}"
+    )
+
+
 class ConstantsDialog(QDialog):
     def __init__(
         self,
@@ -530,6 +562,8 @@ class ConstantsDialog(QDialog):
         recommended_constants: Constants,
         auto_recommendation: bool,
         parent: QWidget | None = None,
+        *,
+        method: TradeMethod | None = None,
     ) -> None:
         super().__init__(parent)
         self.setWindowTitle("상수 편집")
@@ -558,7 +592,11 @@ class ConstantsDialog(QDialog):
 
         self.star_slider = ValueSlider(0, 40, constants.star_reference, step=1, integer=True)
         self.sell_slider = ValueSlider(0, 50, constants.sell_reference, step=1, integer=True)
-        self.division_slider = ValueSlider(8, 80, constants.division_count, step=4, integer=True)
+        is_astra = method == ASTRA_1
+        self.division_slider = ValueSlider(
+            1 if is_astra else 8, 80, constants.division_count,
+            step=1 if is_astra else 4, integer=True,
+        )
         self.capital_slider = ValueSlider(
             10_000,
             200_000,
@@ -570,9 +608,12 @@ class ConstantsDialog(QDialog):
             label_width=100,
         )
 
-        constants_grid.addWidget(self._slider_field("별 지점값 (%)", self.star_slider), 0, 0)
-        constants_grid.addWidget(self._slider_field("지정가 매도 기준값 (%)", self.sell_slider), 0, 1)
-        constants_grid.addWidget(self._slider_field("분할수", self.division_slider), 1, 0)
+        star_field = self._slider_field("별 지점값 (%)", self.star_slider)
+        sell_field = self._slider_field("지정가 매도 기준값 (%)", self.sell_slider)
+        constants_grid.addWidget(star_field, 0, 0)
+        constants_grid.addWidget(sell_field, 0, 1)
+        division_field = self._slider_field("분할수", self.division_slider)
+        constants_grid.addWidget(division_field, 1, 0)
         constants_grid.addWidget(self._slider_field("초기 자본", self.capital_slider), 1, 1)
 
         compound_box = QWidget()
@@ -584,6 +625,12 @@ class ConstantsDialog(QDialog):
         self.compound_selector.set_value(constants.compound)
         compound_layout.addWidget(self.compound_selector)
         constants_grid.addWidget(compound_box, 2, 0, 1, 2)
+        if is_astra or method in (HOLD, MISIN_1, MISIN_2):
+            star_field.hide()
+            sell_field.hide()
+            compound_box.hide()
+        if method == HOLD:
+            division_field.hide()
         constants_grid.setColumnStretch(0, 1)
         constants_grid.setColumnStretch(1, 1)
         layout.addLayout(constants_grid)
@@ -658,6 +705,8 @@ class SettingsDialog(QDialog):
         graph_types: tuple[str, ...],
         export_individual_csv: bool,
         parent: QWidget | None = None,
+        *,
+        viewer_chart: str | None = None,
     ) -> None:
         super().__init__(parent)
         self.setWindowTitle("설정")
@@ -711,6 +760,23 @@ class SettingsDialog(QDialog):
         self.download_button.clicked.connect(self._download_data)
         data_layout.addWidget(self.download_button)
         scroll_layout.addWidget(data_card)
+
+        if viewer_chart is not None:
+            self.setMinimumHeight(390)
+            graph_card = QFrame()
+            graph_card.setObjectName("settingsCard")
+            graph_layout = QVBoxLayout(graph_card)
+            graph_layout.setContentsMargins(16, 14, 16, 16)
+            graph_layout.addWidget(self._option_title("차트 표시 방법"))
+            self.chart_choice = QComboBox()
+            self.chart_choice.setObjectName("versionCombo")
+            self.chart_choice.addItem("차트봉", "candle")
+            self.chart_choice.addItem("꺾은선그래프", "line")
+            self.chart_choice.setCurrentIndex(max(0, self.chart_choice.findData(viewer_chart)))
+            graph_layout.addWidget(self.chart_choice)
+            scroll_layout.addWidget(graph_card)
+            self._finish_layout(layout, scroll_layout, scroll_content)
+            return
 
         graph_card = QFrame()
         graph_card.setObjectName("settingsCard")
@@ -783,6 +849,11 @@ class SettingsDialog(QDialog):
         self.individual_csv_checkbox.setChecked(export_individual_csv)
         self.individual_csv_checkbox.toggled.connect(self.individualCsvChanged.emit)
         scroll_layout.addWidget(self.individual_csv_checkbox)
+        self._finish_layout(layout, scroll_layout, scroll_content)
+
+    def _finish_layout(
+        self, layout: QVBoxLayout, scroll_layout: QVBoxLayout, scroll_content: QWidget
+    ) -> None:
         scroll_layout.addStretch()
 
         self.settings_scroll.setWidget(scroll_content)
@@ -906,6 +977,17 @@ class BacktestSeries:
     color: str
 
     def detail_text(self) -> str:
+        if self.method == HOLD:
+            return f"{self.label} ({self.color.upper()})\n초기 자본 ${self.initial_capital:,}"
+        if self.method == ASTRA_1:
+            return f"{self.label} ({self.color.upper()})\n" + astra_constants_summary(
+                self.constants, self.initial_capital,
+            )
+        if self.method in (MISIN_1, MISIN_2):
+            return (
+                f"{self.label} ({self.color.upper()})\n"
+                f"분할수 {self.constants.division_count} · 초기 자본 ${self.initial_capital:,}"
+            )
         compound = self.constants.compound
         timing = "실시간" if compound.is_realtime else "회차"
         return (
@@ -1337,25 +1419,12 @@ class MainWindow(QMainWindow):
         editor = QDateEdit(date)
         editor.setObjectName("dateEdit")
         editor.setCalendarPopup(True)
-        self._apply_calendar_theme(editor)
+        style_market_calendar(editor, self.theme_name)
         editor.setDisplayFormat("yyyy.MM.dd")
         editor.setMinimumDate(minimum_date)
         editor.setMaximumDate(maximum_date)
         editor.setMinimumHeight(40)
         return editor
-
-    def _apply_calendar_theme(self, editor: QDateEdit) -> None:
-        calendar = editor.calendarWidget()
-        sunday_format = QTextCharFormat()
-        sunday_format.setForeground(
-            QColor(themed_color("#01497c", self.theme_name))
-        )
-        saturday_format = QTextCharFormat()
-        saturday_format.setForeground(
-            QColor(themed_color("#2a6f97", self.theme_name))
-        )
-        calendar.setWeekdayTextFormat(Qt.DayOfWeek.Sunday, sunday_format)
-        calendar.setWeekdayTextFormat(Qt.DayOfWeek.Saturday, saturday_format)
 
     def _selected_method(self) -> TradeMethod:
         return self.version_combo.currentData()
@@ -1404,6 +1473,8 @@ class MainWindow(QMainWindow):
         self._update_description()
         if self.auto_constants_enabled:
             self._apply_recommended_constants()
+        else:
+            self._update_constants_summary()
         self._update_graph_label_suggestion()
 
     def _update_description(self) -> None:
@@ -1425,6 +1496,18 @@ class MainWindow(QMainWindow):
 
     def _update_constants_summary(self) -> None:
         constants = self.current_constants
+        method = self._selected_method()
+        if method == HOLD:
+            self.constants_summary.setText(f"초기 자본 ${self.initial_capital:,}")
+            return
+        if method == ASTRA_1:
+            self.constants_summary.setText(astra_constants_summary(constants, self.initial_capital))
+            return
+        if method in (MISIN_1, MISIN_2):
+            self.constants_summary.setText(
+                f"분할수 {constants.division_count} · 초기 자본 ${self.initial_capital:,}"
+            )
+            return
         compound = constants.compound
         if compound.ratio == 0:
             compound_text = "없음"
@@ -1449,6 +1532,7 @@ class MainWindow(QMainWindow):
             ),
             auto_recommendation=self.auto_constants_enabled,
             parent=self,
+            method=self._selected_method(),
         )
         if dialog.exec() != QDialog.DialogCode.Accepted:
             return
@@ -1787,10 +1871,19 @@ class MainWindow(QMainWindow):
         for editor_name in ("start_date", "end_date"):
             editor = getattr(self, editor_name, None)
             if editor is not None:
-                self._apply_calendar_theme(editor)
+                style_market_calendar(editor, self.theme_name)
                 editor.update()
 
     def _apply_style(self) -> None:
+        style_sheet = self.application_style_sheet(self.theme_name)
+        app = QApplication.instance()
+        if app is not None:
+            app.setStyleSheet(style_sheet)
+        else:
+            self.setStyleSheet(style_sheet)
+
+    @staticmethod
+    def application_style_sheet(theme_name: str) -> str:
         checkmark_path = (resource_directory() / "assets" / "check.svg").as_posix()
         style_sheet = (
             """
@@ -2188,12 +2281,7 @@ class MainWindow(QMainWindow):
             """
         )
         style_sheet = style_sheet.replace("__CHECKMARK_PATH__", checkmark_path)
-        style_sheet = themed_style_sheet(style_sheet, self.theme_name)
-        app = QApplication.instance()
-        if app is not None:
-            app.setStyleSheet(style_sheet)
-        else:
-            self.setStyleSheet(style_sheet)
+        return themed_style_sheet(style_sheet, theme_name)
 
 
 def main() -> None:

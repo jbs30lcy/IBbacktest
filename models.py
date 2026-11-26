@@ -1,4 +1,5 @@
 from dataclasses import dataclass
+from datetime import date
 from typing import Any, Callable, TypeAlias
 
 
@@ -8,13 +9,20 @@ class CompoundMode:
     is_realtime: bool
 
 
+@dataclass(frozen=True)
+class AstraLot:
+    sell_day: int
+    quantity: int
+    cost: float
+
+
 @dataclass
 class State:
     profit: float
     initial_capital: float
     capital: float
     cash: float
-    quantity: int
+    quantity: int | float
     average_price: float
     t: float
     buy_unit: int
@@ -26,6 +34,13 @@ class State:
     realized_profit: float = 0
     peak_profit: float = 0
     pending_profit: float = 0
+    shalt_recovery_price: float | None = None
+    astra_day: int = 0
+    astra_lots: tuple[AstraLot, ...] = ()
+
+    @property
+    def actual_cash(self) -> float:
+        return self.cash + self.profit
 
 
 @dataclass
@@ -51,6 +66,9 @@ class Prices:
     adj_close: float
     previous_close: float | None = None
     previous_five_close_average: float | None = None
+    twenty_close_average_before_previous: float | None = None
+    previous_astra_close_average: float | None = None
+    trading_date: date | None = None
 
 
 PrepareMethod: TypeAlias = Callable[[State, Constants], None]
@@ -72,6 +90,7 @@ class Strategy:
     prepare: PrepareMethod
     create_orders: OrderMethod
     settle: SettleMethod
+    adjust_prices: bool = False
 
 
 TradeMethod: TypeAlias = Strategy

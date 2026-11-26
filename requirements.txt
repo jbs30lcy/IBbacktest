@@ -3,3 +3,4 @@ yfinance~=1.5.1
 matplotlib~=3.10.0
 PyQt6>=6,<7
 PyInstaller>=6,<7
+python-calamine>=0.3,<1

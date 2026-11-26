@@ -5,7 +5,7 @@ from pathlib import Path
 import pandas as pd
 
 from engine import trade
-from methods import get_default_constants
+from methods import ASTRA_1_TREND_DAYS, get_default_constants
 from models import Constants, State, TradeMethod
 from report import (
     DEFAULT_GRAPH_TYPES,
@@ -36,6 +36,20 @@ def calculate_buy_unit(
     return int(round(splits.prod()))
 
 
+def load_market_data(csv_path: str | Path, *, adjust_prices: bool = False) -> pd.DataFrame:
+    data = pd.read_csv(csv_path, parse_dates=["Date"])
+    if adjust_prices:
+        adjustment = data["Adj Close"] / data["Close"]
+        ohlc = ["Open", "High", "Low", "Close"]
+        data[ohlc] = data[ohlc].mul(adjustment, axis=0)
+    previous_close = data["Close"].shift(1)
+    data["_Previous Close"] = previous_close
+    data["_Previous 5 Close Average"] = previous_close.rolling(5).mean()
+    data["_20 Close Average Before Previous"] = previous_close.shift(1).rolling(20).mean()
+    data["_Previous Astra Close Average"] = previous_close.rolling(ASTRA_1_TREND_DAYS).mean()
+    return data
+
+
 def _run_method_backtest(
     csv_path: str | Path,
     initial_state: State,
@@ -51,9 +65,7 @@ def _run_method_backtest(
     else:
         constants = copy(constants)
 
-    data = pd.read_csv(csv_path, parse_dates=["Date"])
-    data["_Previous Close"] = data["Close"].shift(1)
-    data["_Previous 5 Close Average"] = data["Close"].shift(1).rolling(5).mean()
+    data = load_market_data(csv_path, adjust_prices=method.adjust_prices)
 
     first_date = data["Date"].min()
     last_date = data["Date"].max()
@@ -91,8 +103,8 @@ def _run_method_backtest(
             "Buy Unit": state.buy_unit,
             "Mode": state.mode,
             "Position Value": position_value,
-            "Actual Cash": state.profit + state.cash,
-            "Total Value": state.profit + state.cash + position_value,
+            "Actual Cash": state.actual_cash,
+            "Total Value": state.actual_cash + position_value,
         })
 
     result = pd.DataFrame(records)

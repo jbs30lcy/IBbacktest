@@ -1,7 +1,10 @@
 from dataclasses import replace
-from typing import Any, Dict, List
+from datetime import date
+from functools import partial
+from math import isclose
+from typing import Any, Callable, Dict, List
 
-from models import CompoundMode, Constants, Prices, State, Strategy, TEffect, TradeMethod
+from models import AstraLot, CompoundMode, Constants, Prices, State, Strategy, TEffect, TradeMethod
 
 
 Order = Dict[str, Any]
@@ -18,12 +21,19 @@ c_half_round = CompoundMode(0.5, False)
 c_full_realtime = CompoundMode(1, True)
 c_full_round = CompoundMode(1, False)
 
+ASTRA_1_TREND_DAYS = 200
+ASTRA_1_HOLD_DAYS = 8
+ASTRA_1_WEAK_BUY_RATIO = 0.2
+ASTRA_1_TRADE_FEE_RATE = 0.0005
+HOLD_TRADE_FEE_RATE = 0.0005
+MISIN_TRADE_FEE_RATE = 0.0005
+
 
 def create_order(
     method: str,
     order_type: str,
     amount: float | None = None,
-    quantity: int | None = None,
+    quantity: int | float | None = None,
     price: float | None = None,
     t_effect: TEffect | None = None,
 ) -> Order:
@@ -113,13 +123,119 @@ def prepare_fixed_amount(state: State, constants: Constants) -> None:
     state.buy_amount = state.capital / constants.division_count
 
 
+def prepare_hold(state: State, constants: Constants) -> None:
+    state.buy_amount = state.cash if state.mode == "normal" and not state.quantity else 0
+
+
+def create_orders_hold(state: State, constants: Constants, prices: Prices) -> list[Order]:
+    if state.buy_amount <= 0:
+        return []
+    order = MOObuy(amount=state.buy_amount)
+    order["fee_rate"] = HOLD_TRADE_FEE_RATE
+    return [order]
+
+
+def settle_hold(state: State, executed: list[Order], constants: Constants, prices: Prices) -> None:
+    state.mode = "hold" if state.quantity else "cash"
+
+
+def prepare_astra_1(state: State, constants: Constants) -> None:
+    if constants.division_count <= 0:
+        raise ValueError("Astra 1 분할수는 0보다 커야 합니다.")
+    state.buy_amount = state.initial_capital / constants.division_count
+
+
+def create_orders_astra_1(state: State, constants: Constants, prices: Prices) -> list[Order]:
+    orders = []
+    due_lots = [lot for lot in state.astra_lots if lot.sell_day <= state.astra_day]
+    if due_lots:
+        sell = create_order("MOO", "sell", quantity=sum(lot.quantity for lot in due_lots))
+        sell["fee_rate"] = ASTRA_1_TRADE_FEE_RATE
+        sell["cost_basis"] = sum(lot.cost for lot in due_lots)
+        orders.append(sell)
+
+    average = prices.previous_astra_close_average
+    above_average = (
+        average is not None
+        and prices.previous_close is not None
+        and prices.previous_close >= average
+    )
+    amount = state.buy_amount if above_average else state.buy_amount * ASTRA_1_WEAK_BUY_RATIO
+    if amount > 0:
+        buy = MOObuy(amount=amount)
+        buy["fee_rate"] = ASTRA_1_TRADE_FEE_RATE
+        buy["buy_at_least_one_unit"] = True
+        orders.append(buy)
+    return orders
+
+
+def settle_astra_1(
+    state: State,
+    executed: list[Order],
+    constants: Constants,
+    prices: Prices,
+) -> None:
+    lots = state.astra_lots
+    for order in executed:
+        if order["type"] == "sell":
+            realized = order["realized_profit"]
+            state.profit += realized
+            state.realized_profit += realized
+            state.cash -= realized
+            lots = tuple(lot for lot in lots if lot.sell_day > state.astra_day)
+        else:
+            quantity = order["actual_quantity"]
+            cost = quantity * order["actual_price"] + order["fee"]
+            lots += (AstraLot(state.astra_day + ASTRA_1_HOLD_DAYS, quantity, cost),)
+
+    state.astra_lots = lots
+    state.astra_day += 1
+    state.t = len(lots)
+
+
+def create_orders_misin(
+    state: State,
+    constants: Constants,
+    prices: Prices,
+    *,
+    origin: date,
+    cycle_days: int,
+    double_buy_day: int,
+) -> list[Order]:
+    if prices.trading_date is None:
+        raise ValueError("misin 전략에는 거래일이 필요합니다.")
+    cycle_day = (prices.trading_date - origin).days % cycle_days + 1
+    buy_turns = 2 if cycle_day == double_buy_day else 1
+    amount = state.buy_amount * buy_turns
+    can_buy = state.cash >= amount or isclose(state.cash, amount, rel_tol=1e-12)
+    if cycle_day == 1 or not can_buy:
+        if not state.quantity:
+            return []
+        order = create_order("MOO", "sell", quantity=state.quantity, t_effect=e_zero)
+    else:
+        order = MOObuy(amount=amount, t_effect=TEffect(increment=buy_turns))
+        order["fractional"] = True
+    order["fee_rate"] = MISIN_TRADE_FEE_RATE
+    return [order]
+
+
+def settle_misin(state: State, executed: list[Order], constants: Constants, prices: Prices) -> None:
+    for order in executed:
+        apply_t_effect(state, order)
+        if order["type"] == "sell":
+            state.capital = state.cash
+            state.realized_profit += order["realized_profit"]
+
+
 def prepare_IB2_2(state: State, constants: Constants) -> None:
     if state.mode == "normal" or state.buy_amount <= 0:
         prepare_fixed_amount(state, constants)
 
 
 def prepare_IB4(state: State, constants: Constants) -> None:
-    if state.mode == "alternate":
+    if state.mode == "shalt":
+        state.buy_amount = 0
+    elif state.mode == "alternate":
         state.buy_amount = state.cash / 4
     else:
         remaining_turns = constants.division_count - state.t
@@ -379,6 +495,10 @@ def create_orders_IB4entiresell(
     return create_orders_IB4(state, constants, prices)
 
 
+def weak_halt_recovery_price(state: State, constants: Constants) -> float:
+    return state.average_price * (1 - constants.star_reference * 0.01)
+
+
 def create_orders_IB4_WeakHalt(
     state: State,
     constants: Constants,
@@ -386,7 +506,7 @@ def create_orders_IB4_WeakHalt(
 ) -> List[Order]:
     """In alternate mode, wait for recovery to the star-reference price."""
     if state.mode == "alternate":
-        recovery_price = state.average_price * (1 - constants.star_reference * 0.01)
+        recovery_price = weak_halt_recovery_price(state, constants)
         return [LOsell(recovery_price, quantity=state.quantity, t_effect=e_zero)]
     return create_orders_IB4(state, constants, prices)
 
@@ -402,15 +522,51 @@ def create_orders_IB4_OHalt(
     return create_orders_IB4(state, constants, prices)
 
 
-def create_orders_IB4_StrongHalt(
+def rebound_target(prices: Prices) -> float | None:
+    average = prices.twenty_close_average_before_previous
+    if average is None or prices.previous_close is None:
+        return None
+    target = average * 1.07
+    return target if prices.previous_close > target else None
+
+
+def create_orders_IB4_20RBHalt(
     state: State,
     constants: Constants,
     prices: Prices,
 ) -> List[Order]:
-    """In alternate mode, wait for the standard IB4 profit target."""
     if state.mode == "alternate":
-        target_price = state.average_price * (1 + constants.sell_reference * 0.01)
-        return [LOsell(target_price, quantity=state.quantity, t_effect=e_zero)]
+        target = rebound_target(prices)
+        if target is None:
+            return []
+        return [LOsell(target, quantity=state.quantity, t_effect=e_zero)]
+    return create_orders_IB4(state, constants, prices)
+
+
+def create_orders_IB4_shalt(
+    state: State,
+    constants: Constants,
+    prices: Prices,
+    *,
+    recovery_price: Callable[[State, Constants], float] | None = None,
+) -> List[Order]:
+    if state.mode == "alternate":
+        if recovery_price is not None:
+            state.shalt_recovery_price = recovery_price(state, constants)
+        return [MOCsell(quantity=state.quantity, t_effect=e_zero)]
+
+    if state.mode == "shalt":
+        target = state.shalt_recovery_price
+        if target is None:
+            recovered = rebound_target(prices) is not None
+        else:
+            recovered = prices.previous_close is not None and prices.previous_close >= target
+        if not recovered:
+            return []
+        state.shalt_recovery_price = None
+        state.mode = "normal"
+        prepare_IB4(state, constants)
+
     return create_orders_IB4(state, constants, prices)
 
 
@@ -755,6 +911,21 @@ def settle_IB4_halt(
     raise ValueError(f"Unsupported IB4 halt mode: {state.mode}")
 
 
+def settle_IB4_shalt(
+    state: State,
+    executed: list[Order],
+    constants: Constants,
+    prices: Prices,
+) -> None:
+    if state.mode == "shalt":
+        return
+    liquidating = state.mode == "alternate"
+    settle_IB4_halt(state, executed, constants, prices)
+    if liquidating and state.quantity == 0:
+        state.mode = "shalt"
+        state.buy_amount = 0
+
+
 def settle_IB4_intervalx2(
     state: State,
     executed: list[Order],
@@ -771,41 +942,6 @@ def settle_IB4_intervalx2(
         state.interval = 1
     elif was_alternate and state.mode == "normal":
         state.interval = min(state.interval * 2, 8)
-
-
-def settle_IB4_qsIntx2(
-    state: State,
-    executed: list[Order],
-    constants: Constants,
-    prices: Prices | None = None,
-) -> None:
-    """Apply QuarterSell settlement with the Interval x2 timing rule."""
-    was_alternate = state.mode == "alternate"
-    restart_required = state.quantity == 0
-
-    settle_IB4quartersell(state, executed, constants, prices)
-
-    if restart_required:
-        state.interval = 1
-    elif was_alternate and state.mode == "normal":
-        state.interval = min(state.interval * 2, 8)
-
-
-def settle_IB4_esIntx2(
-    state: State,
-    executed: list[Order],
-    constants: Constants,
-    prices: Prices | None = None,
-) -> None:
-    """Apply EntireSell settlement and slow the next cycle after exhaustion."""
-    was_alternate = state.mode == "alternate"
-
-    settle_IB4entiresell(state, executed, constants, prices)
-
-    if was_alternate:
-        state.interval = min(state.interval * 2, 8)
-    elif state.quantity == 0:
-        state.interval = 1
 
 
 def get_default_constants(product: str, method: TradeMethod) -> Constants:
@@ -891,13 +1027,42 @@ IB4_OHalt = Strategy(
     settle=settle_IB4_halt,
 )
 
-IB4_StrongHalt = Strategy(
-    key="IB4_StrongHalt",
-    name="V4 Strong Halt",
-    description="소진시 지정가 매도가까지 기다리기",
+IB4_20RBHalt = Strategy(
+    key="IB4_20RBHalt",
+    name="V4 20RB Halt",
+    description="전일 종가가 그 이전 20일 평균보다 7% 넘게 높으면 지정가 전량매도",
     prepare=prepare_IB4,
-    create_orders=create_orders_IB4_StrongHalt,
+    create_orders=create_orders_IB4_20RBHalt,
     settle=settle_IB4_halt,
+)
+
+IB4_WeakShalt = Strategy(
+    key="IB4_WeakShalt",
+    name="V4 Weak Shalt",
+    description="소진 시 종가 전량매도 후 전일 종가가 별 지점 회복가에 도달하면 재개",
+    prepare=prepare_IB4,
+    create_orders=partial(create_orders_IB4_shalt, recovery_price=weak_halt_recovery_price),
+    settle=settle_IB4_shalt,
+)
+
+IB4_OShalt = Strategy(
+    key="IB4_OShalt",
+    name="V4 O Shalt",
+    description="소진 시 종가 전량매도 후 전일 종가가 매도 전 평단가에 도달하면 재개",
+    prepare=prepare_IB4,
+    create_orders=partial(
+        create_orders_IB4_shalt, recovery_price=lambda state, constants: state.average_price,
+    ),
+    settle=settle_IB4_shalt,
+)
+
+IB4_20RBShalt = Strategy(
+    key="IB4_20RBShalt",
+    name="V4 20RB Shalt",
+    description="소진 시 종가 전량매도 후 전일 종가가 그 이전 20일 평균보다 7% 넘게 높으면 재개",
+    prepare=prepare_IB4,
+    create_orders=create_orders_IB4_shalt,
+    settle=settle_IB4_shalt,
 )
 
 IB4_intervalx2 = Strategy(
@@ -909,26 +1074,54 @@ IB4_intervalx2 = Strategy(
     settle=settle_IB4_intervalx2,
 )
 
-IB4_qsIntx2 = Strategy(
-    key="IB4_qsIntx2",
-    name="V4 QSInt x2",
-    description="QuarterSell + intervalx2",
-    prepare=prepare_IB4,
-    create_orders=create_orders_IB4quartersell,
-    settle=settle_IB4_qsIntx2,
+HOLD = Strategy(
+    key="HOLD",
+    name="hold",
+    description="첫 거래일 시가에 한 번 매수 후 기간 끝까지 보유",
+    prepare=prepare_hold,
+    create_orders=create_orders_hold,
+    settle=settle_hold,
 )
 
-IB4_esIntx2 = Strategy(
-    key="IB4_esIntx2",
-    name="V4 ESInt x2",
-    description="EntireSell + intervalx2",
-    prepare=prepare_IB4,
-    create_orders=create_orders_IB4entiresell,
-    settle=settle_IB4_esIntx2,
+ASTRA_1 = Strategy(
+    key="ASTRA_1",
+    name="Astra 1",
+    description=(
+        f"매일 시가 매수 · {ASTRA_1_TREND_DAYS}일선 아래 매수액 {ASTRA_1_WEAK_BUY_RATIO:.0%}"
+        f" · {ASTRA_1_HOLD_DAYS}거래일 뒤 시가 매도"
+    ),
+    prepare=prepare_astra_1,
+    create_orders=create_orders_astra_1,
+    settle=settle_astra_1,
+)
+
+MISIN_1 = Strategy(
+    key="MISIN_1",
+    name="misin 1",
+    description="2000-01-07 기준 18일 주기 · 1일째 시가 전량 매도 · 17일째 시가 두 배 매수",
+    prepare=prepare_fixed_amount,
+    create_orders=partial(
+        create_orders_misin, origin=date(2000, 1, 7), cycle_days=18, double_buy_day=17,
+    ),
+    settle=settle_misin,
+    adjust_prices=True,
+)
+
+MISIN_2 = Strategy(
+    key="MISIN_2",
+    name="misin 2",
+    description="2002-12-13 기준 28일 주기 · 1일째 시가 전량 매도 · 13일째 시가 두 배 매수",
+    prepare=prepare_fixed_amount,
+    create_orders=partial(
+        create_orders_misin, origin=date(2002, 12, 13), cycle_days=28, double_buy_day=13,
+    ),
+    settle=settle_misin,
+    adjust_prices=True,
 )
 
 DEFAULTS_BY_PRODUCT: dict[str, dict[str, Constants]] = {
     "TQQQ": {
+        "HOLD": Constants(0, 0, 8, c_no),
         "IB1": Constants(10, 10, 40, c_no),
         "IB2_2": Constants(10, 10, 40, c_no),
         "IB3": Constants(15, 15, 20, c_half_realtime),
@@ -937,12 +1130,17 @@ DEFAULTS_BY_PRODUCT: dict[str, dict[str, Constants]] = {
         "IB4entiresell": Constants(15, 15, 20, c_half_realtime),
         "IB4_WeakHalt": Constants(15, 15, 20, c_half_realtime),
         "IB4_OHalt": Constants(15, 15, 20, c_half_realtime),
-        "IB4_StrongHalt": Constants(15, 15, 20, c_half_realtime),
+        "IB4_20RBHalt": Constants(15, 15, 20, c_half_realtime),
+        "IB4_WeakShalt": Constants(15, 15, 20, c_half_realtime),
+        "IB4_OShalt": Constants(15, 15, 20, c_half_realtime),
+        "IB4_20RBShalt": Constants(15, 15, 20, c_half_realtime),
         "IB4_intervalx2": Constants(15, 15, 20, c_half_realtime),
-        "IB4_qsIntx2": Constants(15, 15, 20, c_half_realtime),
-        "IB4_esIntx2": Constants(15, 15, 20, c_half_realtime),
+        "ASTRA_1": Constants(0, 0, 16, c_no),
+        "MISIN_1": Constants(0, 0, 8, c_no),
+        "MISIN_2": Constants(0, 0, 8, c_no),
     },
     "SOXL": {
+        "HOLD": Constants(0, 0, 8, c_no),
         "IB1": Constants(10, 10, 40, c_no),
         "IB2_2": Constants(10, 10, 40, c_no),
         "IB3": Constants(20, 20, 20, c_half_realtime),
@@ -951,9 +1149,13 @@ DEFAULTS_BY_PRODUCT: dict[str, dict[str, Constants]] = {
         "IB4entiresell": Constants(20, 20, 20, c_half_realtime),
         "IB4_WeakHalt": Constants(20, 20, 20, c_half_realtime),
         "IB4_OHalt": Constants(20, 20, 20, c_half_realtime),
-        "IB4_StrongHalt": Constants(20, 20, 20, c_half_realtime),
+        "IB4_20RBHalt": Constants(20, 20, 20, c_half_realtime),
+        "IB4_WeakShalt": Constants(20, 20, 20, c_half_realtime),
+        "IB4_OShalt": Constants(20, 20, 20, c_half_realtime),
+        "IB4_20RBShalt": Constants(20, 20, 20, c_half_realtime),
         "IB4_intervalx2": Constants(20, 20, 20, c_half_realtime),
-        "IB4_qsIntx2": Constants(20, 20, 20, c_half_realtime),
-        "IB4_esIntx2": Constants(20, 20, 20, c_half_realtime),
+        "ASTRA_1": Constants(0, 0, 16, c_no),
+        "MISIN_1": Constants(0, 0, 8, c_no),
+        "MISIN_2": Constants(0, 0, 8, c_no),
     },
 }
